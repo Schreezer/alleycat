@@ -986,16 +986,20 @@ impl AgentManager {
         cfg.agents.shell.enabled && which::which(&cfg.agents.shell.shell_bin).is_ok()
     }
 
-    async fn hermes_available(&self, env: &LaunchEnvironment) -> bool {
-        let (enabled, bin, api_base) = {
+    async fn hermes_available(&self, _env: &LaunchEnvironment) -> bool {
+        let (enabled, api_base) = {
             let cfg = self.config.load();
             (
                 cfg.agents.hermes.enabled,
-                cfg.agents.hermes.bin.clone(),
                 cfg.agents.hermes.api_base.clone(),
             )
         };
-        enabled && (program_available(env, &bin) || hermes_api_available(&api_base).await)
+        // Hermes CLI one-shot mode does not expose a stable machine-readable
+        // session identifier. Advertising it as available caused each mobile
+        // turn to silently start a fresh conversation. Learnfold's one-command
+        // installer enables the authenticated loopback API, which is the
+        // continuity-safe integration boundary.
+        enabled && hermes_api_available(&api_base).await
     }
 }
 

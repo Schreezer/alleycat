@@ -5,11 +5,11 @@
 //! implemented; unsupported Codex-only features return explicit -32601 errors.
 
 use async_trait::async_trait;
+use directories::BaseDirs;
 use futures::StreamExt;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
@@ -50,10 +50,11 @@ use alleycat_codex_proto::thread::{
 };
 use alleycat_codex_proto::turn::{TurnInterruptResponse, TurnStartParams, TurnStartResponse};
 
-use crate::api_client::{CreateRunRequest, DEFAULT_API_KEY_ENV, HermesApiClient};
+use crate::api_client::{CreateRunMessage, CreateRunRequest, DEFAULT_API_KEY_ENV, HermesApiClient};
 use crate::config::HermesBridgeConfig;
 use crate::index::{HermesBinding, ThreadIndex};
 use crate::state::{ActiveTurn, TurnState};
+use crate::turn_log::TurnLog;
 
 fn random_hex(len: usize) -> String {
     use rand::RngCore;
@@ -92,6 +93,32 @@ fn default_cwd() -> String {
         .ok()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "/tmp".to_string())
+}
+
+fn read_hermes_api_key() -> Option<String> {
+    let hermes_home = std::env::var_os("HERMES_HOME")
+        .map(PathBuf::from)
+        .or_else(|| BaseDirs::new().map(|dirs| dirs.home_dir().join(".hermes")))?;
+    let contents = std::fs::read_to_string(hermes_home.join(".env")).ok()?;
+    contents.lines().find_map(|line| {
+        let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+        let (key, value) = line.split_once('=')?;
+        if key.trim() != "API_SERVER_KEY" {
+            return None;
+        }
+        let value = value.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            })
+            .unwrap_or(value)
+            .trim();
+        (!unquoted.is_empty()).then(|| unquoted.to_string())
+    })
 }
 
 fn user_text(input: &[UserInput]) -> String {
@@ -151,7 +178,7 @@ pub struct HermesBridge {
     config: HermesBridgeConfig,
     index: Arc<ThreadIndex>,
     state: Arc<TurnState>,
-    turns: Arc<Mutex<HashMap<String, Vec<Turn>>>>,
+    turns: Arc<TurnLog>,
     api_client: Arc<HermesApiClient>,
 }
 
@@ -166,17 +193,23 @@ impl HermesBridge {
         };
         let api_key = std::env::var(DEFAULT_API_KEY_ENV)
             .or_else(|_| std::env::var("API_SERVER_KEY"))
-            .ok();
+            .ok()
+            .or_else(read_hermes_api_key);
         let index = config
             .state_dir
             .as_ref()
             .and_then(|dir| ThreadIndex::open_sync(PathBuf::from(dir).join("threads.json")).ok())
             .unwrap_or_else(ThreadIndex::new_in_memory);
+        let turns = config
+            .state_dir
+            .as_ref()
+            .and_then(|dir| TurnLog::open_sync(PathBuf::from(dir).join("turns.json")).ok())
+            .unwrap_or_else(TurnLog::new_in_memory);
         Self {
             config,
             index: Arc::new(index),
             state: Arc::new(TurnState::new()),
-            turns: Arc::new(Mutex::new(HashMap::new())),
+            turns: Arc::new(turns),
             api_client: Arc::new(HermesApiClient::new(&api_base, api_key)),
         }
     }
@@ -236,65 +269,107 @@ impl HermesBridge {
     }
 
     fn start_logged_turn(&self, thread_id: &str, turn_id: &str) {
-        let turn = Turn {
-            id: turn_id.to_string(),
-            items: vec![],
-            items_view: "full".to_string(),
-            status: TurnStatus::InProgress,
-            error: None,
-            started_at: Some(epoch_ms()),
-            completed_at: None,
-            duration_ms: None,
-        };
-        self.turns
-            .lock()
-            .unwrap()
-            .entry(thread_id.to_string())
-            .or_default()
-            .push(turn);
+        self.turns.start(thread_id, turn_id, epoch_ms());
     }
 
     fn push_logged_item(&self, thread_id: &str, turn_id: &str, item: ThreadItem) {
-        if let Some(turn) = self
-            .turns
-            .lock()
-            .unwrap()
-            .get_mut(thread_id)
-            .and_then(|turns| turns.iter_mut().rev().find(|turn| turn.id == turn_id))
-        {
-            turn.items.push(item);
-        }
+        self.turns.push_item(thread_id, turn_id, item);
     }
 
     fn complete_logged_turn(&self, thread_id: &str, turn_id: &str, error: Option<String>) {
-        if let Some(turn) = self
-            .turns
-            .lock()
-            .unwrap()
-            .get_mut(thread_id)
-            .and_then(|turns| turns.iter_mut().rev().find(|turn| turn.id == turn_id))
-        {
-            turn.status = if error.is_some() {
-                TurnStatus::Failed
-            } else {
-                TurnStatus::Completed
-            };
-            turn.error = error.map(|message| alleycat_codex_proto::common::TurnError {
-                message,
-                codex_error_info: None,
-                additional_details: None,
-            });
-            turn.completed_at = Some(epoch_ms());
-        }
+        self.turns.complete(thread_id, turn_id, error, epoch_ms());
     }
 
     fn logged_turns(&self, thread_id: &str) -> Vec<Turn> {
-        self.turns
-            .lock()
-            .unwrap()
-            .get(thread_id)
-            .cloned()
-            .unwrap_or_default()
+        self.turns.turns(thread_id)
+    }
+
+    fn conversation_history(
+        &self,
+        thread_id: &str,
+        excluding_turn_id: &str,
+    ) -> Vec<CreateRunMessage> {
+        self.logged_turns(thread_id)
+            .into_iter()
+            .filter(|turn| turn.id != excluding_turn_id && turn.status == TurnStatus::Completed)
+            .flat_map(|turn| turn.items)
+            .filter_map(|item| match item {
+                ThreadItem::UserMessage { content, .. } => {
+                    let text = user_text(&content);
+                    (!text.trim().is_empty()).then_some(CreateRunMessage {
+                        role: "user".to_string(),
+                        content: text,
+                    })
+                }
+                ThreadItem::AgentMessage { text, .. } => {
+                    (!text.trim().is_empty()).then_some(CreateRunMessage {
+                        role: "assistant".to_string(),
+                        content: text,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_history_contains_prior_turn_but_not_current_prompt() {
+        let bridge = HermesBridge::new(HermesBridgeConfig::default());
+        bridge.start_logged_turn("thread-1", "turn-1");
+        bridge.push_logged_item(
+            "thread-1",
+            "turn-1",
+            ThreadItem::UserMessage {
+                id: "user-1".to_string(),
+                content: vec![UserInput::Text {
+                    text: "Remember cobalt.".to_string(),
+                    text_elements: vec![],
+                }],
+            },
+        );
+        bridge.push_logged_item(
+            "thread-1",
+            "turn-1",
+            ThreadItem::AgentMessage {
+                id: "agent-1".to_string(),
+                text: "I will remember cobalt.".to_string(),
+                phase: None,
+                memory_citation: None,
+            },
+        );
+        bridge.complete_logged_turn("thread-1", "turn-1", None);
+
+        bridge.start_logged_turn("thread-1", "turn-2");
+        bridge.push_logged_item(
+            "thread-1",
+            "turn-2",
+            ThreadItem::UserMessage {
+                id: "user-2".to_string(),
+                content: vec![UserInput::Text {
+                    text: "What was the marker?".to_string(),
+                    text_elements: vec![],
+                }],
+            },
+        );
+
+        assert_eq!(
+            bridge.conversation_history("thread-1", "turn-2"),
+            vec![
+                CreateRunMessage {
+                    role: "user".to_string(),
+                    content: "Remember cobalt.".to_string(),
+                },
+                CreateRunMessage {
+                    role: "assistant".to_string(),
+                    content: "I will remember cobalt.".to_string(),
+                },
+            ]
+        );
     }
 }
 
@@ -731,7 +806,16 @@ impl HermesBridge {
                     self.dispatch_turn_api(ctx, &thread_id, &turn_id, &session_id, &p)
                         .await
                 } else {
-                    self.dispatch_turn_cli(ctx, &thread_id, &turn_id, &p).await
+                    let message = "Hermes gateway API is unavailable. Re-run the Learnfold setup prompt to enable the authenticated local gateway; the bridge will not fall back to a stateless CLI session.".to_string();
+                    self.emit_turn_completed(
+                        ctx,
+                        &thread_id,
+                        &turn_id,
+                        None,
+                        Some(message.clone()),
+                    )
+                    .await;
+                    error_response(-32603, &message)
                 }
             }
             crate::config::HermesMode::Cli { .. } => {
@@ -1097,6 +1181,7 @@ impl HermesBridge {
             session_id: Some(session_id.to_string()),
             cwd,
             model: params.model.clone(),
+            conversation_history: self.conversation_history(thread_id, turn_id),
         };
         let run = match self.api_client.create_run(request).await {
             Ok(run) => run,

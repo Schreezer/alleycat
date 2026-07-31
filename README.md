@@ -35,7 +35,7 @@ The daemon spawns external coding-agent CLIs on demand — install whichever one
 | `pi` | See pi-mono docs. |
 | `codex` | Install the `codex` CLI ([codex docs](https://github.com/openai/codex)). The daemon spawns `codex app-server` on demand. |
 | `droid` | Install Factory Droid, then either run `droid login` once or set `FACTORY_API_KEY` in the daemon environment. |
-| `hermes` | Install stock [Hermes Agent](https://github.com/NousResearch/hermes-agent). Alleycat prefers the Hermes gateway API on loopback and falls back to `hermes -z`; set `API_SERVER_KEY` or `HERMES_API_KEY` only in the daemon environment if your API server requires it. |
+| `hermes` | Install stock [Hermes Agent](https://github.com/NousResearch/hermes-agent) and enable its authenticated loopback API server. Alleycat reads `API_SERVER_KEY` from the selected Hermes profile's `.env` (or `HERMES_API_KEY`/`API_SERVER_KEY` from its environment). |
 
 ## Commands
 
@@ -65,7 +65,7 @@ The daemon talks to the CLI over a Unix domain socket on macOS/Linux and a per-u
 | `opencode` | Yes, one shared backend | Lazy spawn of `opencode serve --port=auto --auth-token=auto` on first connect, gated on `/global/health`. Or set `OPENCODE_BRIDGE_BACKEND_URL` to point at an existing instance. |
 | `claude` | Yes, per codex thread | `ClaudePool` spawns `claude -p --input-format stream-json --output-format stream-json --session-id <thread_id> --dangerously-skip-permissions` on demand. Same 16-cap, 10-minute idle reap, LRU eviction as pi. Sessions resume on next access via `--resume <thread_id>`. |
 | `droid` | Yes, per codex thread | Spawns `droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc --cwd <cwd>` and translates Factory session notifications into the codex app-server wire. |
-| `hermes` | Yes, one turn per request | Uses stock Hermes gateway API (`/health`, `/v1/runs`, `/v1/runs/{id}/events`, `/v1/runs/{id}/stop`) when available, otherwise spawns `hermes -z <prompt>` and `--resume <session>` with argv-only process creation. API keys stay inside the daemon process and are never sent to paired clients. |
+| `hermes` | Yes, one turn per request | Uses the stock Hermes gateway API (`/health`, `/v1/runs`, `/v1/runs/{id}/events`, `/v1/runs/{id}/stop`). The bridge persists its Codex-shaped turn projection and supplies prior conversation history on every run. Auto mode fails clearly when the gateway is unavailable instead of silently starting a stateless CLI conversation. API keys stay on the host and are never sent to paired clients. |
 
 ## Pair payload
 
@@ -139,7 +139,7 @@ bin = "hermes"
 api_base = "http://127.0.0.1:8642"
 ```
 
-Reload swaps config that's read per-request (token, agent enable flags). Codex's `bin`/`host`/`port`, pi's `bin`, Amp's `bin`/permission mode, OpenCode's `bin`/runtime port, Droid's `bin`, and Hermes's `bin`/`api_base` are pinned at first spawn; changing those requires `alleycat stop` + `serve`. Codex `host`/`port` are only used by the legacy websocket fallback. For Hermes API mode, bind the Hermes gateway to loopback and put `API_SERVER_KEY`/`HERMES_API_KEY` only in the Alleycat daemon environment; mobile clients authenticate through Alleycat pairing and never receive the Hermes key.
+Reload swaps config that's read per-request (token, agent enable flags). Codex's `bin`/`host`/`port`, pi's `bin`, Amp's `bin`/permission mode, OpenCode's `bin`/runtime port, Droid's `bin`, and Hermes's `bin`/`api_base` are pinned at first spawn; changing those requires `alleycat stop` + `serve`. Codex `host`/`port` are only used by the legacy websocket fallback. For Hermes API mode, bind the gateway to loopback. Alleycat reads `API_SERVER_KEY` from `$HERMES_HOME/.env` when the daemon environment does not provide `HERMES_API_KEY`/`API_SERVER_KEY`; mobile clients authenticate through Alleycat pairing and never receive the Hermes key.
 
 ## File layout
 
