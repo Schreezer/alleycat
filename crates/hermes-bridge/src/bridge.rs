@@ -366,6 +366,7 @@ impl HermesBridge {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -961,10 +962,10 @@ impl HermesBridge {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        return error_response(
+        error_response(
             -32603,
             "Hermes accepted the stop request but did not reach a terminal state within 7.5 seconds",
-        );
+        )
     }
 
     async fn handle_review_start(
