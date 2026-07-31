@@ -35,7 +35,7 @@ The daemon spawns external coding-agent CLIs on demand — install whichever one
 | `pi` | See pi-mono docs. |
 | `codex` | Install the `codex` CLI ([codex docs](https://github.com/openai/codex)). The daemon spawns `codex app-server` on demand. |
 | `droid` | Install Factory Droid, then either run `droid login` once or set `FACTORY_API_KEY` in the daemon environment. |
-| `hermes` | Install stock [Hermes Agent](https://github.com/NousResearch/hermes-agent) and enable its authenticated loopback API server. Alleycat reads `API_SERVER_KEY` from the selected Hermes profile's `.env` (or `HERMES_API_KEY`/`API_SERVER_KEY` from its environment). |
+| `hermes` | Install a Hermes build that advertises the authenticated, idempotent Runs contract and enable its loopback API server. The reviewed baseline is [`Schreezer/hermes-agent@95574e9`](https://github.com/Schreezer/hermes-agent/commit/95574e945cea3c404e6bc36be695634c14e0b9c7), proposed upstream in [NousResearch/hermes-agent#75519](https://github.com/NousResearch/hermes-agent/pull/75519). Until that patch ships upstream, do not use the stock installer for this lane. Alleycat reads `API_SERVER_KEY` from the selected Hermes profile's `.env` (or `HERMES_API_KEY`/`API_SERVER_KEY` from its environment). |
 
 ## Commands
 
@@ -65,7 +65,7 @@ The daemon talks to the CLI over a Unix domain socket on macOS/Linux and a per-u
 | `opencode` | Yes, one shared backend | Lazy spawn of `opencode serve --port=auto --auth-token=auto` on first connect, gated on `/global/health`. Or set `OPENCODE_BRIDGE_BACKEND_URL` to point at an existing instance. |
 | `claude` | Yes, per codex thread | `ClaudePool` spawns `claude -p --input-format stream-json --output-format stream-json --session-id <thread_id> --dangerously-skip-permissions` on demand. Same 16-cap, 10-minute idle reap, LRU eviction as pi. Sessions resume on next access via `--resume <thread_id>`. |
 | `droid` | Yes, per codex thread | Spawns `droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc --cwd <cwd>` and translates Factory session notifications into the codex app-server wire. |
-| `hermes` | Yes, one turn per request | Uses the stock Hermes gateway API (`/health`, `/v1/runs`, `/v1/runs/{id}/events`, `/v1/runs/{id}/stop`). The bridge persists its Codex-shaped turn projection and supplies prior conversation history on every run. Auto mode fails clearly when the gateway is unavailable instead of silently starting a stateless CLI conversation. API keys stay on the host and are never sent to paired clients. |
+| `hermes` | Yes, one turn per request | Uses the authenticated Hermes gateway API (`/v1/capabilities`, `/v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}/events`, `/v1/runs/{id}/approval`, `/v1/runs/{id}/stop`). The bridge requires `run_submission_idempotency` and the complete Runs/session contract before accepting a turn, persists its Codex-shaped turn projection, and supplies bounded prior conversation history on every run. Auto mode fails clearly when the gateway is unavailable or incompatible instead of silently starting a stateless CLI conversation. API keys stay on the host and are never sent to paired clients. |
 
 ## Pair payload
 

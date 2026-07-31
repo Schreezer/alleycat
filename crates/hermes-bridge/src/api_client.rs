@@ -54,7 +54,7 @@ impl CapabilitiesResponse {
         ] {
             ensure!(
                 self.features.get(feature).and_then(Value::as_bool) == Some(true),
-                "Hermes gateway is missing required capability `{feature}`"
+                "Hermes gateway is missing required capability `{feature}`. Use a compatible Hermes release or the reviewed Learnfold baseline Schreezer/hermes-agent@95574e945cea3c404e6bc36be695634c14e0b9c7"
             );
         }
         ensure!(
@@ -522,6 +522,22 @@ mod tests {
         }))
         .unwrap();
         capabilities.validate_runs_contract().unwrap();
+    }
+
+    #[test]
+    fn incompatible_gateway_names_the_reviewed_hermes_baseline() {
+        let capabilities: CapabilitiesResponse = serde_json::from_value(serde_json::json!({
+            "runtime": {"tool_execution": "server", "split_runtime": false},
+            "features": {"run_submission": true}
+        }))
+        .unwrap();
+
+        let error = capabilities
+            .validate_runs_contract()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("run_submission_idempotency"));
+        assert!(error.contains("95574e945cea3c404e6bc36be695634c14e0b9c7"));
     }
 
     #[test]
