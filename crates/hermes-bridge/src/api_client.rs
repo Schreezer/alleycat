@@ -39,6 +39,20 @@ pub struct CreateRunRequest {
     /// Optional model override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Prior user/assistant messages for multi-turn continuity.
+    ///
+    /// Stock Hermes accepts this field and gives it precedence over
+    /// `previous_response_id`. Supplying it keeps continuity correct on
+    /// versions whose Runs API correlates `session_id` but does not reload the
+    /// session transcript automatically.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conversation_history: Vec<CreateRunMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateRunMessage {
+    pub role: String,
+    pub content: String,
 }
 
 /// Response from `POST /v1/runs`.
@@ -221,6 +235,10 @@ mod tests {
             session_id: Some("thread-1".to_string()),
             cwd: Some("/tmp".to_string()),
             model: None,
+            conversation_history: vec![CreateRunMessage {
+                role: "user".to_string(),
+                content: "remember blue".to_string(),
+            }],
         };
         let value = serde_json::to_value(req).unwrap();
         assert_eq!(
@@ -233,6 +251,10 @@ mod tests {
             Some(&Value::String("thread-1".to_string()))
         );
         assert!(value.get("sessionId").is_none());
+        assert_eq!(
+            value["conversation_history"][0]["content"],
+            Value::String("remember blue".to_string())
+        );
     }
 
     #[tokio::test]
@@ -289,6 +311,7 @@ mod tests {
                 session_id: Some("session-1".to_string()),
                 cwd: None,
                 model: None,
+                conversation_history: vec![],
             })
             .await
             .unwrap();
