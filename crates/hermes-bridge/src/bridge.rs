@@ -53,7 +53,9 @@ use alleycat_codex_proto::turn::{
     TurnInterruptParams, TurnInterruptResponse, TurnStartParams, TurnStartResponse,
 };
 
-use crate::api_client::{CreateRunMessage, CreateRunRequest, DEFAULT_API_KEY_ENV, HermesApiClient};
+use crate::api_client::{
+    CreateRunMessage, CreateRunRequest, DEFAULT_API_KEY_ENV, HermesApiClient, HermesModel,
+};
 use crate::approval::{ApprovalChoice, request_client_approval};
 use crate::config::HermesBridgeConfig;
 use crate::index::{HermesBinding, ThreadIndex, TurnBindingUpdate};
@@ -94,6 +96,57 @@ fn error_response(code: i64, message: &str) -> Result<Value, JsonRpcError> {
 
 fn to_value<T: serde::Serialize>(value: T) -> Result<Value, JsonRpcError> {
     serde_json::to_value(value).map_err(|e| rpc_error(-32603, format!("serialize response: {e}")))
+}
+
+fn codex_model_list(hermes_models: Vec<HermesModel>) -> Result<ModelListResponse, JsonRpcError> {
+    if hermes_models.is_empty() {
+        return Err(rpc_error(-32603, "Hermes returned an empty model catalog"));
+    }
+    if hermes_models.iter().any(|model| model.id.trim().is_empty()) {
+        return Err(rpc_error(
+            -32603,
+            "Hermes returned a model without an identifier",
+        ));
+    }
+    Ok(ModelListResponse {
+        data: hermes_models
+            .into_iter()
+            .enumerate()
+            .map(|(index, hermes_model)| {
+                let is_default = index == 0;
+                let description = if is_default {
+                    "Hermes gateway default model".to_string()
+                } else if let Some(root) = hermes_model.root.as_deref() {
+                    format!("Hermes model route resolving to {root}")
+                } else {
+                    "Hermes model route".to_string()
+                };
+                alleycat_codex_proto::model::Model {
+                    id: hermes_model.id.clone(),
+                    model: hermes_model.id.clone(),
+                    upgrade: None,
+                    upgrade_info: None,
+                    availability_nux: None,
+                    display_name: hermes_model.id,
+                    description,
+                    hidden: false,
+                    supported_reasoning_efforts: vec![
+                        alleycat_codex_proto::model::ReasoningEffortOption {
+                            reasoning_effort: ReasoningEffort::Medium,
+                            description: "Default Hermes reasoning effort".to_string(),
+                        },
+                    ],
+                    default_reasoning_effort: ReasoningEffort::Medium,
+                    input_modalities: vec![json!("text")],
+                    supports_personality: false,
+                    additional_speed_tiers: vec![],
+                    service_tiers: vec![],
+                    is_default,
+                }
+            })
+            .collect(),
+        next_cursor: None,
+    })
 }
 
 fn default_cwd() -> String {
@@ -877,6 +930,38 @@ impl Bridge for HermesBridge {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hermes_catalog_preserves_the_gateway_virtual_default_and_routes() {
+        let response = codex_model_list(vec![
+            HermesModel {
+                id: "learnfoldflawless".to_string(),
+                root: Some("learnfoldflawless".to_string()),
+            },
+            HermesModel {
+                id: "fast".to_string(),
+                root: Some("gpt-5.6-luna".to_string()),
+            },
+        ])
+        .unwrap();
+        assert_eq!(response.data[0].id, "learnfoldflawless");
+        assert!(response.data[0].is_default);
+        assert_eq!(response.data[1].id, "fast");
+        assert!(!response.data[1].is_default);
+        assert!(response.data[1].description.contains("gpt-5.6-luna"));
+    }
+
+    #[test]
+    fn hermes_catalog_fails_closed_when_no_selectable_model_is_advertised() {
+        assert!(codex_model_list(vec![]).is_err());
+        assert!(
+            codex_model_list(vec![HermesModel {
+                id: "  ".to_string(),
+                root: None,
+            }])
+            .is_err()
+        );
+    }
 
     async fn serve_status_once(status: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1883,31 +1968,23 @@ impl HermesBridge {
 
 impl HermesBridge {
     async fn handle_model_list(&self, _ctx: &Conn, _params: Value) -> Result<Value, JsonRpcError> {
-        to_value(ModelListResponse {
-            data: vec![alleycat_codex_proto::model::Model {
+        let hermes_models = match &self.config.mode {
+            crate::config::HermesMode::Cli { .. } => vec![crate::api_client::HermesModel {
                 id: "hermes-agent".to_string(),
-                model: "hermes-agent".to_string(),
-                upgrade: None,
-                upgrade_info: None,
-                availability_nux: None,
-                display_name: "Hermes Agent".to_string(),
-                description: "Hermes Agent via Alleycat bridge".to_string(),
-                hidden: false,
-                supported_reasoning_efforts: vec![
-                    alleycat_codex_proto::model::ReasoningEffortOption {
-                        reasoning_effort: ReasoningEffort::Medium,
-                        description: "Default Hermes reasoning effort".to_string(),
-                    },
-                ],
-                default_reasoning_effort: ReasoningEffort::Medium,
-                input_modalities: vec![json!("text")],
-                supports_personality: false,
-                additional_speed_tiers: vec![],
-                service_tiers: vec![],
-                is_default: true,
+                root: None,
             }],
-            next_cursor: None,
-        })
+            crate::config::HermesMode::Api { .. } | crate::config::HermesMode::Auto { .. } => {
+                self.require_api_contract().await?;
+                self.api_client
+                    .models()
+                    .await
+                    .map_err(|error| {
+                        rpc_error(-32603, format!("read Hermes model catalog: {error}"))
+                    })?
+                    .data
+            }
+        };
+        to_value(codex_model_list(hermes_models)?)
     }
 
     async fn handle_account_read(

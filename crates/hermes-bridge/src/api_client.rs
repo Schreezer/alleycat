@@ -95,6 +95,19 @@ pub struct CreateRunResponse {
     pub session_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ModelsResponse {
+    #[serde(default)]
+    pub data: Vec<HermesModel>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HermesModel {
+    pub id: String,
+    #[serde(default)]
+    pub root: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct CreateRunError {
     source: anyhow::Error,
@@ -284,6 +297,23 @@ impl HermesApiClient {
         let capabilities = self.capabilities().await?;
         capabilities.validate_runs_contract()?;
         Ok(capabilities)
+    }
+
+    pub async fn models(&self) -> Result<ModelsResponse> {
+        let response = self
+            .authenticated(
+                self.client
+                    .get(format!("{}/v1/models", self.base_url))
+                    .timeout(self.lifecycle_request_timeout),
+            )
+            .send()
+            .await
+            .context("GET /v1/models")?;
+        Self::require_success(response, "model catalog")
+            .await?
+            .json()
+            .await
+            .context("parsing model catalog response")
     }
 
     pub async fn create_run(
@@ -571,7 +601,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_http_request(&mut socket).await;
                 assert!(request.contains("authorization: Bearer secret-key\r\n"));
@@ -587,6 +617,19 @@ mod tests {
                                 "run_approval_response": true, "approval_events": true,
                                 "session_resources": true, "session_fork": true
                             }
+                        })
+                        .to_string(),
+                    )
+                } else if request.starts_with("GET /v1/models ") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({
+                            "object": "list",
+                            "data": [
+                                {"id": "learnfoldflawless", "root": "learnfoldflawless"},
+                                {"id": "fast", "root": "gpt-5.6-luna"}
+                            ]
                         })
                         .to_string(),
                     )
@@ -636,6 +679,9 @@ mod tests {
         let client =
             HermesApiClient::new(&format!("http://{address}"), Some("secret-key".to_string()));
         client.ensure_runs_contract().await.unwrap();
+        let models = client.models().await.unwrap();
+        assert_eq!(models.data[0].id, "learnfoldflawless");
+        assert_eq!(models.data[1].root.as_deref(), Some("gpt-5.6-luna"));
         assert_eq!(
             client.create_session("session-1", None).await.unwrap(),
             "session-1"
