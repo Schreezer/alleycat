@@ -147,11 +147,20 @@ fn validate_hermes_model_catalog(models: &[HermesModel]) -> Result<(), JsonRpcEr
     if models.is_empty() {
         return Err(rpc_error(-32603, "Hermes returned an empty model catalog"));
     }
-    if models.iter().any(|model| model.id.trim().is_empty()) {
-        return Err(rpc_error(
-            -32603,
-            "Hermes returned a model without an identifier",
-        ));
+    let mut model_ids = std::collections::HashSet::new();
+    for model in models {
+        if model.id.trim().is_empty() {
+            return Err(rpc_error(
+                -32603,
+                "Hermes returned a model without an identifier",
+            ));
+        }
+        if !model_ids.insert(model.id.as_str()) {
+            return Err(rpc_error(
+                -32603,
+                format!("Hermes returned duplicate model identifier `{}`", model.id),
+            ));
+        }
     }
     Ok(())
 }
@@ -166,18 +175,25 @@ fn resolve_gateway_model(
         return Ok(models[0].id.clone());
     }
     let requested = requested.expect("checked above");
-    models
+    if let Some(model) = models.iter().find(|model| model.id == requested) {
+        return Ok(model.id.clone());
+    }
+    let mut root_matches = models
         .iter()
-        .find(|model| {
-            model.id == requested || model.root.as_deref().is_some_and(|root| root == requested)
-        })
-        .map(|model| model.id.clone())
-        .ok_or_else(|| {
-            rpc_error(
-                -32602,
-                format!("Hermes model `{requested}` is not present in the gateway model catalog"),
-            )
-        })
+        .filter(|model| model.root.as_deref() == Some(requested));
+    let Some(model) = root_matches.next() else {
+        return Err(rpc_error(
+            -32602,
+            format!("Hermes model `{requested}` is not present in the gateway model catalog"),
+        ));
+    };
+    if root_matches.next().is_some() {
+        return Err(rpc_error(
+            -32602,
+            format!("Hermes model root `{requested}` is ambiguous in the gateway model catalog"),
+        ));
+    }
+    Ok(model.id.clone())
 }
 
 fn default_cwd() -> String {
@@ -1026,6 +1042,52 @@ mod tests {
         assert!(resolve_gateway_model(&models, Some("missing")).is_err());
     }
 
+    #[test]
+    fn gateway_model_exact_id_beats_an_earlier_root_alias() {
+        let models = vec![
+            HermesModel {
+                id: "routed".to_string(),
+                root: Some("exact".to_string()),
+            },
+            HermesModel {
+                id: "exact".to_string(),
+                root: Some("provider-model".to_string()),
+            },
+        ];
+
+        assert_eq!(
+            resolve_gateway_model(&models, Some("exact")).unwrap(),
+            "exact"
+        );
+    }
+
+    #[test]
+    fn gateway_model_rejects_ambiguous_root_aliases_and_duplicate_ids() {
+        let ambiguous_root = vec![
+            HermesModel {
+                id: "route-a".to_string(),
+                root: Some("shared-root".to_string()),
+            },
+            HermesModel {
+                id: "route-b".to_string(),
+                root: Some("shared-root".to_string()),
+            },
+        ];
+        assert!(resolve_gateway_model(&ambiguous_root, Some("shared-root")).is_err());
+
+        let duplicate_ids = vec![
+            HermesModel {
+                id: "duplicate".to_string(),
+                root: Some("provider-a".to_string()),
+            },
+            HermesModel {
+                id: "duplicate".to_string(),
+                root: Some("provider-b".to_string()),
+            },
+        ];
+        assert!(resolve_gateway_model(&duplicate_ids, Some("duplicate")).is_err());
+    }
+
     async fn serve_status_once(status: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1447,6 +1509,80 @@ mod tests {
                 .turn_for_mobile_result_call_id("thread-1", "call-other")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn completed_mobile_result_replays_before_gateway_or_catalog_lookup() {
+        let bridge = HermesBridge::new(HermesBridgeConfig {
+            mode: crate::config::HermesMode::Api {
+                api_base: "http://127.0.0.1:9".to_string(),
+            },
+            state_dir: None,
+        })
+        .unwrap();
+        bridge
+            .index
+            .upsert(HermesBinding {
+                thread_id: "thread-stale".to_string(),
+                hermes_session_id: "session-stale".to_string(),
+                model: Some("catalog-entry-that-no-longer-exists".to_string()),
+                developer_instructions: None,
+                approval_policy: Some(AskForApproval::Never),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
+                created_at: 1,
+                updated_at: 1,
+                preview: None,
+                cwd: None,
+                name: None,
+                forked_from_id: None,
+                archived: false,
+            })
+            .unwrap();
+        bridge
+            .start_logged_turn("thread-stale", "turn-original")
+            .unwrap();
+        let mobile_result =
+            "{\"learnfold_tool_result\":{\"call_id\":\"call-durable\"}}\n\nContinue.";
+        bridge
+            .persist_logged_item(
+                "thread-stale",
+                "turn-original",
+                ThreadItem::UserMessage {
+                    id: "user-original".to_string(),
+                    content: vec![UserInput::Text {
+                        text: mobile_result.to_string(),
+                        text_elements: vec![],
+                    }],
+                },
+            )
+            .unwrap();
+        assert!(bridge.complete_logged_turn("thread-stale", "turn-original", None));
+
+        let session = Arc::new(alleycat_bridge_core::session::Session::new(
+            "hermes",
+            "test-node".to_string(),
+            16,
+            1 << 20,
+        ));
+        let ctx = Conn::from_session(session);
+        let value = bridge
+            .handle_turn_start(
+                &ctx,
+                serde_json::to_value(TurnStartParams {
+                    thread_id: "thread-stale".to_string(),
+                    input: vec![UserInput::Text {
+                        text: mobile_result.to_string(),
+                        text_elements: vec![],
+                    }],
+                    model: Some("another-stale-selection".to_string()),
+                    ..TurnStartParams::default()
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("local replay must not require the unavailable gateway");
+        let response: TurnStartResponse = serde_json::from_value(value).unwrap();
+        assert_eq!(response.turn.id, "turn-original");
     }
 
     #[test]
@@ -1913,6 +2049,15 @@ impl HermesBridge {
             .get_by_thread(&thread_id)
             .ok_or_else(|| rpc_error(-32602, "thread not found"))?;
         let text = user_text(&p.input);
+        // A completed mobile result submission is a local idempotency lookup.
+        // It must remain replayable while the gateway is unavailable or its
+        // model catalog has changed, otherwise the phone can duplicate a tool
+        // side effect merely because a retry crossed a server outage.
+        if let Some(call_id) = mobile_tool_result_call_id(&text)
+            && let Some(turn) = self.turn_for_mobile_result_call_id(&thread_id, &call_id)
+        {
+            return to_value(TurnStartResponse { turn });
+        }
         if !matches!(&self.config.mode, crate::config::HermesMode::Cli { .. }) {
             self.require_api_contract().await?;
             self.reconcile_durable_active_turn(ctx, &thread_id).await?;
@@ -1920,11 +2065,6 @@ impl HermesBridge {
                 self.resolve_api_model(p.model.as_deref().or(binding.model.as_deref()))
                     .await?,
             );
-        }
-        if let Some(call_id) = mobile_tool_result_call_id(&text)
-            && let Some(turn) = self.turn_for_mobile_result_call_id(&thread_id, &call_id)
-        {
-            return to_value(TurnStartResponse { turn });
         }
         let turn_id = format!("turn_{}", random_hex(12));
         let session_id = binding.hermes_session_id.clone();

@@ -23,6 +23,7 @@ mod bridge;
 mod cli_adapter;
 mod config;
 mod index;
+mod private_storage;
 mod sse;
 mod state;
 mod turn_log;

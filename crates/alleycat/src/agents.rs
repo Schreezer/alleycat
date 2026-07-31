@@ -120,7 +120,9 @@ pub struct AgentManager {
     /// Hermes is initialized lazily so disabled-at-start config reloads work,
     /// and failed initialization can be retried after local state is repaired.
     hermes_bridge: Arc<OnceCell<Arc<HermesBridge>>>,
-    hermes_state_dir: Option<String>,
+    /// Resolved without filesystem I/O at daemon startup. Path or permission
+    /// failures are surfaced only if Hermes is actually requested.
+    hermes_state_dir: Result<String, String>,
     /// Opencode is built lazily because constructing it spawns the opencode
     /// child + opens an SSE subscription; we don't want to pay that cost on
     /// daemon startup if no client ever asks for opencode.
@@ -253,12 +255,7 @@ impl AgentManager {
         bridges.insert(AgentKind::Grok, grok_bridge);
         bridges.insert(AgentKind::Shell, shell_bridge);
 
-        let hermes_state_dir = hermes_state_dir(codex_home.as_deref(), &daemon_env);
-        if let Some(ref dir) = hermes_state_dir {
-            tokio::fs::create_dir_all(dir)
-                .await
-                .with_context(|| format!("creating {dir}"))?;
-        }
+        let hermes_state_dir = hermes_state_dir();
 
         let session_cfg = &snapshot.session;
         let registry_config = SessionRegistryConfig {
@@ -1015,13 +1012,16 @@ impl AgentManager {
         let state_dir = self.hermes_state_dir.clone();
         self.hermes_bridge
             .get_or_try_init(|| async {
+                let state_dir = state_dir.map_err(|error| {
+                    anyhow!("determining application-specific Hermes state directory: {error}")
+                })?;
                 let cfg = self.config.load();
                 build_hermes_bridge(HermesBridgeConfig {
                     mode: HermesMode::Auto {
                         api_base: cfg.agents.hermes.api_base.clone(),
                         bin: Some(cfg.agents.hermes.bin.clone()),
                     },
-                    state_dir,
+                    state_dir: Some(state_dir),
                 })
                 .context("initializing Hermes bridge")
             })
@@ -1424,11 +1424,12 @@ fn env_path(env: &LaunchEnvironment, key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn hermes_state_dir(codex_home: Option<&Path>, env: &LaunchEnvironment) -> Option<String> {
-    codex_home
-        .map(Path::to_path_buf)
-        .or_else(|| env_path(env, "HOME").map(|home| home.join(".codex")))
-        .map(|root| root.join("hermes-bridge").to_string_lossy().to_string())
+fn hermes_state_dir() -> Result<String, String> {
+    hermes_state_dir_from_root(crate::paths::state_dir_path().map_err(|error| error.to_string()))
+}
+
+fn hermes_state_dir_from_root(root: Result<PathBuf, String>) -> Result<String, String> {
+    root.map(|root| root.join("hermes-bridge").to_string_lossy().to_string())
 }
 
 fn pi_program_aliases() -> [(OsString, Vec<OsString>); 2] {
@@ -1571,33 +1572,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hermes_state_defaults_to_codex_home_under_user_home() {
+    fn hermes_state_uses_application_specific_state_directory() {
         let mut home = crate::test_support::TempHome::new();
         let home_path = home.path().to_path_buf();
         home.override_env(&[("HOME", home_path.to_str().unwrap()), ("CODEX_HOME", "")]);
-        let env = LaunchEnvironment::current();
+        let path = PathBuf::from(hermes_state_dir().unwrap());
 
         assert_eq!(
-            hermes_state_dir(None, &env),
-            Some(
-                home_path
-                    .join(".codex/hermes-bridge")
-                    .to_string_lossy()
-                    .to_string()
-            )
+            path,
+            crate::paths::state_dir_path()
+                .unwrap()
+                .join("hermes-bridge")
+        );
+        assert!(!path.starts_with(home_path.join(".codex")));
+        assert!(
+            !path.exists(),
+            "path resolution must not eagerly create Hermes state"
         );
     }
 
     #[test]
-    fn hermes_state_honors_explicit_codex_home() {
+    fn disabled_hermes_path_resolution_does_not_create_an_unwritable_subdirectory() {
         let home = crate::test_support::TempHome::new();
-        let explicit = home.path().join("custom-codex");
-        let env = LaunchEnvironment::current();
-
-        assert_eq!(
-            hermes_state_dir(Some(&explicit), &env),
-            Some(explicit.join("hermes-bridge").to_string_lossy().to_string())
+        let blocker = home.path().join("state-blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let candidate = PathBuf::from(
+            hermes_state_dir_from_root(Ok(blocker.clone())).expect("path derivation is pure"),
         );
+
+        // AgentManager now stores only a path value until `hermes_bridge_arc`
+        // is requested. A disabled Hermes agent therefore never attempts this
+        // creation and cannot prevent the other agents from starting.
+        assert!(!candidate.exists());
+        assert!(std::fs::create_dir_all(&candidate).is_err());
+        assert!(blocker.is_file());
     }
 
     #[test]

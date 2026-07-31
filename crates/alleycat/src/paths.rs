@@ -55,8 +55,10 @@ pub fn config_dir() -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Per-user state directory. Holds host.key, host.lock, daemon.pid.
-pub fn state_dir() -> anyhow::Result<PathBuf> {
+/// Resolve the per-user, application-specific state directory without touching
+/// the filesystem. Lazy subsystems use this so their private subdirectories do
+/// not become a daemon-wide startup dependency.
+pub(crate) fn state_dir_path() -> anyhow::Result<PathBuf> {
     let dirs = project_dirs()?;
     let path = if let Some(state) = dirs.state_dir() {
         state.to_path_buf()
@@ -71,6 +73,12 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
     } else {
         dirs.config_dir().to_path_buf()
     };
+    Ok(path)
+}
+
+/// Per-user state directory. Holds host.key, host.lock, daemon.pid.
+pub fn state_dir() -> anyhow::Result<PathBuf> {
+    let path = state_dir_path()?;
     ensure_dir(&path)?;
     Ok(path)
 }

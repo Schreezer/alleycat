@@ -4,9 +4,11 @@ use alleycat_codex_proto::common::{ApprovalsReviewer, AskForApproval};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::private_storage::{create_private_file, prepare_private_file, secure_file};
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -83,9 +85,7 @@ impl ThreadIndex {
 
     /// Synchronous open used by bridge construction.
     pub fn open_sync(path: PathBuf) -> anyhow::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        prepare_private_file(&path)?;
         let persisted = match std::fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => serde_json::from_str::<PersistedIndex>(&text)?,
             Ok(_) => PersistedIndex::default(),
@@ -263,9 +263,7 @@ impl ThreadIndex {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = Path::new(path).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        prepare_private_file(path)?;
         let mut bindings: Vec<_> = inner.by_thread.values().cloned().collect();
         bindings.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
         let data = PersistedIndex { bindings };
@@ -274,10 +272,11 @@ impl ThreadIndex {
         let temporary =
             path.with_extension(format!("json.{}.{}.tmp", std::process::id(), sequence));
         let write_result = (|| -> anyhow::Result<()> {
-            let mut file = std::fs::File::create(&temporary)?;
+            let mut file = create_private_file(&temporary)?;
             file.write_all(&json)?;
             file.sync_all()?;
             std::fs::rename(&temporary, path)?;
+            secure_file(path)?;
             #[cfg(unix)]
             if let Some(parent) = path.parent() {
                 std::fs::File::open(parent)?.sync_all()?;
@@ -377,5 +376,39 @@ mod tests {
         };
         assert!(index.upsert(binding()).is_err());
         assert!(index.get_by_thread("thread-1").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_index_directory_and_atomic_replacements_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("hermes-bridge");
+        let path = state.join("threads.json");
+        let index = ThreadIndex::open_sync(path.clone()).unwrap();
+        index.upsert(binding()).unwrap();
+        index
+            .update_after_turn(
+                "thread-1",
+                TurnBindingUpdate {
+                    hermes_session_id: None,
+                    model: Some("learnfoldflawless".to_string()),
+                    approval_policy: None,
+                    preview: None,
+                    cwd: None,
+                    updated_at: 2,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

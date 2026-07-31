@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::private_storage::{create_private_file, prepare_private_file, secure_file};
+
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -58,9 +60,7 @@ impl TurnLog {
     }
 
     pub fn open_sync(path: PathBuf) -> anyhow::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        prepare_private_file(&path)?;
         let persisted = match std::fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
             Ok(_) => PersistedTurnLog::default(),
@@ -262,15 +262,17 @@ impl TurnLog {
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
+        prepare_private_file(path)?;
         let bytes = serde_json::to_vec_pretty(inner)?;
         let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temporary =
             path.with_extension(format!("json.{}.{}.tmp", std::process::id(), sequence));
         let write_result = (|| -> anyhow::Result<()> {
-            let mut file = std::fs::File::create(&temporary)?;
+            let mut file = create_private_file(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             std::fs::rename(&temporary, path)?;
+            secure_file(path)?;
             #[cfg(unix)]
             if let Some(parent) = path.parent() {
                 std::fs::File::open(parent)?.sync_all()?;
@@ -404,5 +406,27 @@ mod tests {
         std::fs::write(&path, b"{not-json").unwrap();
         assert!(TurnLog::open_sync(path.clone()).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"{not-json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_turn_log_directory_and_atomic_replacements_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("hermes-bridge");
+        let path = state.join("turns.json");
+        let log = TurnLog::open_sync(path.clone()).unwrap();
+        log.start("thread-1", "turn-1", 10).unwrap();
+        log.complete("thread-1", "turn-1", None, 20).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
