@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let bridge = Arc::new(HermesBridge::new(config_from_env()));
+    let bridge = Arc::new(HermesBridge::new(config_from_env())?);
 
     match socket_arg() {
         Some(path) => {

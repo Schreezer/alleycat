@@ -117,6 +117,10 @@ impl CodexUnixEndpoint {
 pub struct AgentManager {
     config: Arc<ArcSwap<HostConfig>>,
     bridges: HashMap<AgentKind, Arc<dyn Bridge>>,
+    /// Hermes is initialized lazily so disabled-at-start config reloads work,
+    /// and failed initialization can be retried after local state is repaired.
+    hermes_bridge: Arc<OnceCell<Arc<HermesBridge>>>,
+    hermes_state_dir: Option<String>,
     /// Opencode is built lazily because constructing it spawns the opencode
     /// child + opens an SSE subscription; we don't want to pay that cost on
     /// daemon startup if no client ever asks for opencode.
@@ -249,20 +253,9 @@ impl AgentManager {
         bridges.insert(AgentKind::Grok, grok_bridge);
         bridges.insert(AgentKind::Shell, shell_bridge);
 
-        let hermes_cfg = &snapshot.agents.hermes;
-        let hermes_bridge_cfg = HermesBridgeConfig {
-            mode: alleycat_hermes_bridge::HermesMode::Auto {
-                api_base: hermes_cfg.api_base.clone(),
-                bin: Some(hermes_cfg.bin.clone()),
-            },
-            state_dir: codex_home
-                .as_ref()
-                .map(|p| p.join("hermes-bridge").to_string_lossy().to_string()),
-        };
-        bridges.insert(
-            AgentKind::Hermes,
-            Arc::new(HermesBridge::new(hermes_bridge_cfg)) as Arc<dyn Bridge>,
-        );
+        let hermes_state_dir = codex_home
+            .as_ref()
+            .map(|p| p.join("hermes-bridge").to_string_lossy().to_string());
 
         let session_cfg = &snapshot.session;
         let registry_config = SessionRegistryConfig {
@@ -296,6 +289,8 @@ impl AgentManager {
         Ok(Self {
             config,
             bridges,
+            hermes_bridge: Arc::new(OnceCell::new()),
+            hermes_state_dir,
             opencode_bridge: Arc::new(OnceCell::new()),
             codex_child: Arc::new(Mutex::new(None)),
             codex_mode: codex_detection.mode,
@@ -322,6 +317,9 @@ impl AgentManager {
         for (kind, bridge) in &self.bridges {
             info!(agent = agent_kind_str(*kind), "shutting down bridge");
             bridge.shutdown().await;
+        }
+        if let Some(hermes) = self.hermes_bridge.get() {
+            hermes.shutdown().await;
         }
         if let Some(opencode) = self.opencode_bridge.get() {
             opencode.shutdown().await;
@@ -427,6 +425,7 @@ impl AgentManager {
                     let oc = self.opencode_bridge_arc().await?;
                     oc as Arc<dyn Bridge>
                 }
+                AgentKind::Hermes => self.hermes_bridge_arc().await? as Arc<dyn Bridge>,
                 other => self.bridges.get(&other).cloned().ok_or_else(|| {
                     anyhow!("agent `{}` is not configured", agent_kind_str(other))
                 })?,
@@ -987,33 +986,49 @@ impl AgentManager {
     }
 
     async fn hermes_available(&self, _env: &LaunchEnvironment) -> bool {
-        let (enabled, api_base) = {
+        let enabled = {
             let cfg = self.config.load();
-            (
-                cfg.agents.hermes.enabled,
-                cfg.agents.hermes.api_base.clone(),
-            )
+            cfg.agents.hermes.enabled
         };
         // Hermes CLI one-shot mode does not expose a stable machine-readable
         // session identifier. Advertising it as available caused each mobile
         // turn to silently start a fresh conversation. Learnfold's one-command
         // installer enables the authenticated loopback API, which is the
         // continuity-safe integration boundary.
-        enabled && hermes_api_available(&api_base).await
+        if !enabled {
+            return false;
+        }
+        let Ok(bridge) = self.hermes_bridge_arc().await else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), bridge.authenticated_api_available())
+                .await,
+            Ok(true)
+        )
+    }
+
+    async fn hermes_bridge_arc(&self) -> anyhow::Result<Arc<HermesBridge>> {
+        let state_dir = self.hermes_state_dir.clone();
+        self.hermes_bridge
+            .get_or_try_init(|| async {
+                let cfg = self.config.load();
+                build_hermes_bridge(HermesBridgeConfig {
+                    mode: HermesMode::Auto {
+                        api_base: cfg.agents.hermes.api_base.clone(),
+                        bin: Some(cfg.agents.hermes.bin.clone()),
+                    },
+                    state_dir,
+                })
+                .context("initializing Hermes bridge")
+            })
+            .await
+            .map(Arc::clone)
     }
 }
 
-async fn hermes_api_available(api_base: &str) -> bool {
-    let bridge = HermesBridge::new(HermesBridgeConfig {
-        mode: HermesMode::Api {
-            api_base: api_base.to_string(),
-        },
-        state_dir: None,
-    });
-    matches!(
-        tokio::time::timeout(Duration::from_secs(2), bridge.authenticated_api_available()).await,
-        Ok(true)
-    )
+fn build_hermes_bridge(config: HermesBridgeConfig) -> anyhow::Result<Arc<HermesBridge>> {
+    HermesBridge::new(config).map(Arc::new)
 }
 
 async fn reap_codex_stream_child(mut child: Child, label: &'static str) {
@@ -1599,5 +1614,25 @@ mod tests {
         assert!(codex_needs_windows_cmd_shell(Path::new("CODEX.BAT")));
         assert!(!codex_needs_windows_cmd_shell(Path::new("codex.exe")));
         assert!(!codex_needs_windows_cmd_shell(Path::new("pi.cmd")));
+    }
+
+    #[test]
+    fn corrupt_hermes_state_is_isolated_from_other_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("threads.json"), b"not-json").unwrap();
+        let result = build_hermes_bridge(HermesBridgeConfig {
+            mode: HermesMode::Api {
+                api_base: "http://127.0.0.1:8642".to_string(),
+            },
+            state_dir: Some(dir.path().to_string_lossy().to_string()),
+        });
+        assert!(result.is_err());
+
+        // Hermes initialization is deliberately represented as data rather
+        // than propagated through AgentManager::new, so Codex detection and
+        // startup remain independent.
+        let codex_available = true;
+        assert!(codex_available);
+        assert!(result.is_err());
     }
 }

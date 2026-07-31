@@ -3,8 +3,12 @@
 use alleycat_codex_proto::common::{ApprovalsReviewer, AskForApproval};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A single binding: codex thread ↔ Hermes session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +17,8 @@ pub struct HermesBinding {
     pub thread_id: String,
     pub hermes_session_id: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub developer_instructions: Option<String>,
     #[serde(default)]
     pub approval_policy: Option<AskForApproval>,
     #[serde(default)]
@@ -54,7 +60,7 @@ pub struct ThreadIndex {
     inner: Mutex<Inner>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Inner {
     by_thread: HashMap<String, HermesBinding>,
     by_session: HashMap<String, String>,
@@ -82,7 +88,9 @@ impl ThreadIndex {
         }
         let persisted = match std::fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => serde_json::from_str::<PersistedIndex>(&text)?,
-            _ => PersistedIndex::default(),
+            Ok(_) => PersistedIndex::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PersistedIndex::default(),
+            Err(error) => return Err(error.into()),
         };
         let mut by_thread = HashMap::new();
         let mut by_session = HashMap::new();
@@ -103,16 +111,17 @@ impl ThreadIndex {
     }
 
     /// Insert or update a binding.
-    pub fn upsert(&self, mut binding: HermesBinding) {
+    pub fn upsert(&self, mut binding: HermesBinding) -> anyhow::Result<()> {
         normalize_binding(&mut binding);
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(old) = inner.by_thread.remove(&binding.thread_id) {
-            inner.by_session.remove(&old.hermes_session_id);
-        }
-        let sid = binding.hermes_session_id.clone();
-        let tid = binding.thread_id.clone();
-        inner.by_session.insert(sid, tid.clone());
-        inner.by_thread.insert(tid, binding);
+        self.mutate_and_persist(|inner| {
+            if let Some(old) = inner.by_thread.remove(&binding.thread_id) {
+                inner.by_session.remove(&old.hermes_session_id);
+            }
+            let sid = binding.hermes_session_id.clone();
+            let tid = binding.thread_id.clone();
+            inner.by_session.insert(sid, tid.clone());
+            inner.by_thread.insert(tid, binding);
+        })
     }
 
     /// Look up a binding by codex thread id.
@@ -133,13 +142,14 @@ impl ThreadIndex {
 
     /// Remove a binding and return it.
     #[allow(dead_code)]
-    pub fn remove(&self, thread_id: &str) -> Option<HermesBinding> {
-        let mut inner = self.inner.lock().unwrap();
-        let binding = inner.by_thread.remove(thread_id);
-        if let Some(ref b) = binding {
-            inner.by_session.remove(&b.hermes_session_id);
-        }
-        binding
+    pub fn remove(&self, thread_id: &str) -> anyhow::Result<Option<HermesBinding>> {
+        self.mutate_and_persist(|inner| {
+            let binding = inner.by_thread.remove(thread_id);
+            if let Some(ref b) = binding {
+                inner.by_session.remove(&b.hermes_session_id);
+            }
+            binding
+        })
     }
 
     pub fn all(&self) -> Vec<HermesBinding> {
@@ -169,12 +179,13 @@ impl ThreadIndex {
         thread_id: &str,
         archived: bool,
         updated_at: i64,
-    ) -> Option<HermesBinding> {
-        let mut inner = self.inner.lock().unwrap();
-        let binding = inner.by_thread.get_mut(thread_id)?;
-        binding.archived = archived;
-        binding.updated_at = updated_at;
-        Some(binding.clone())
+    ) -> anyhow::Result<Option<HermesBinding>> {
+        self.mutate_and_persist(|inner| {
+            let binding = inner.by_thread.get_mut(thread_id)?;
+            binding.archived = archived;
+            binding.updated_at = updated_at;
+            Some(binding.clone())
+        })
     }
 
     pub fn set_name(
@@ -182,73 +193,101 @@ impl ThreadIndex {
         thread_id: &str,
         name: Option<String>,
         updated_at: i64,
-    ) -> Option<HermesBinding> {
-        let mut inner = self.inner.lock().unwrap();
-        let binding = inner.by_thread.get_mut(thread_id)?;
-        binding.name = name;
-        binding.updated_at = updated_at;
-        Some(binding.clone())
+    ) -> anyhow::Result<Option<HermesBinding>> {
+        self.mutate_and_persist(|inner| {
+            let binding = inner.by_thread.get_mut(thread_id)?;
+            binding.name = name;
+            binding.updated_at = updated_at;
+            Some(binding.clone())
+        })
     }
 
     pub fn update_after_turn(
         &self,
         thread_id: &str,
         update: TurnBindingUpdate,
-    ) -> Option<HermesBinding> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut old_session_id = None;
-        let mut new_session_id = None;
-        let updated = {
-            let binding = inner.by_thread.get_mut(thread_id)?;
-            if let Some(session_id) = update.hermes_session_id {
-                old_session_id = Some(std::mem::replace(
-                    &mut binding.hermes_session_id,
-                    session_id.clone(),
-                ));
-                new_session_id = Some(session_id);
+    ) -> anyhow::Result<Option<HermesBinding>> {
+        self.mutate_and_persist(|inner| {
+            let mut old_session_id = None;
+            let mut new_session_id = None;
+            let updated = {
+                let binding = inner.by_thread.get_mut(thread_id)?;
+                if let Some(session_id) = update.hermes_session_id {
+                    old_session_id = Some(std::mem::replace(
+                        &mut binding.hermes_session_id,
+                        session_id.clone(),
+                    ));
+                    new_session_id = Some(session_id);
+                }
+                if update.model.is_some() {
+                    binding.model = update.model;
+                }
+                if update.approval_policy.is_some() {
+                    binding.approval_policy = update.approval_policy;
+                }
+                if update
+                    .preview
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    binding.preview = update.preview;
+                }
+                if update.cwd.is_some() {
+                    binding.cwd = update.cwd;
+                }
+                binding.updated_at = update.updated_at;
+                binding.clone()
+            };
+            if let Some(old) = old_session_id {
+                inner.by_session.remove(&old);
             }
-            if update.model.is_some() {
-                binding.model = update.model;
+            if let Some(new) = new_session_id {
+                inner.by_session.insert(new, thread_id.to_string());
             }
-            if update.approval_policy.is_some() {
-                binding.approval_policy = update.approval_policy;
-            }
-            if update
-                .preview
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
-            {
-                binding.preview = update.preview;
-            }
-            if update.cwd.is_some() {
-                binding.cwd = update.cwd;
-            }
-            binding.updated_at = update.updated_at;
-            binding.clone()
-        };
-        if let Some(old) = old_session_id {
-            inner.by_session.remove(&old);
-        }
-        if let Some(new) = new_session_id {
-            inner.by_session.insert(new, thread_id.to_string());
-        }
-        Some(updated)
+            Some(updated)
+        })
     }
 
-    /// Persist to disk. In-memory indexes intentionally no-op.
-    pub fn persist(&self) -> anyhow::Result<()> {
+    fn mutate_and_persist<R>(&self, mutate: impl FnOnce(&mut Inner) -> R) -> anyhow::Result<R> {
+        let mut inner = self.inner.lock().unwrap();
+        let previous = inner.clone();
+        let result = mutate(&mut inner);
+        if let Err(error) = self.persist_locked(&inner) {
+            *inner = previous;
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    fn persist_locked(&self, inner: &Inner) -> anyhow::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let inner = self.inner.lock().unwrap();
         let mut bindings: Vec<_> = inner.by_thread.values().cloned().collect();
         bindings.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
         let data = PersistedIndex { bindings };
-        let json = serde_json::to_string_pretty(&data)?;
-        std::fs::write(path, json)?;
+        let json = serde_json::to_vec_pretty(&data)?;
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary =
+            path.with_extension(format!("json.{}.{}.tmp", std::process::id(), sequence));
+        let write_result = (|| -> anyhow::Result<()> {
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, path)?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        write_result?;
         Ok(())
     }
 }
@@ -268,6 +307,7 @@ mod tests {
             thread_id: "thread-1".to_string(),
             hermes_session_id: "session-1".to_string(),
             model: None,
+            developer_instructions: None,
             approval_policy: Some(AskForApproval::OnRequest),
             approvals_reviewer: Some(ApprovalsReviewer::User),
             created_at: 1,
@@ -283,18 +323,20 @@ mod tests {
     #[test]
     fn turn_override_updates_sticky_approval_policy() {
         let index = ThreadIndex::new_in_memory();
-        index.upsert(binding());
-        index.update_after_turn(
-            "thread-1",
-            TurnBindingUpdate {
-                hermes_session_id: None,
-                model: None,
-                approval_policy: Some(AskForApproval::Never),
-                preview: None,
-                cwd: None,
-                updated_at: 2,
-            },
-        );
+        index.upsert(binding()).unwrap();
+        index
+            .update_after_turn(
+                "thread-1",
+                TurnBindingUpdate {
+                    hermes_session_id: None,
+                    model: None,
+                    approval_policy: Some(AskForApproval::Never),
+                    preview: None,
+                    cwd: None,
+                    updated_at: 2,
+                },
+            )
+            .unwrap();
         assert_eq!(
             index.get_by_thread("thread-1").unwrap().approval_policy,
             Some(AskForApproval::Never)
@@ -312,5 +354,28 @@ mod tests {
         .unwrap();
         assert!(binding.approval_policy.is_none());
         assert!(binding.approvals_reviewer.is_none());
+        assert!(binding.developer_instructions.is_none());
+    }
+
+    #[test]
+    fn corrupt_index_is_preserved_and_refuses_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.json");
+        std::fs::write(&path, b"{not-json").unwrap();
+        assert!(ThreadIndex::open_sync(path.clone()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"{not-json");
+    }
+
+    #[test]
+    fn failed_persistence_rolls_back_in_memory_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"block").unwrap();
+        let index = ThreadIndex {
+            path: Some(blocker.join("threads.json")),
+            inner: Mutex::new(Inner::default()),
+        };
+        assert!(index.upsert(binding()).is_err());
+        assert!(index.get_by_thread("thread-1").is_none());
     }
 }

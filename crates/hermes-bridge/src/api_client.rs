@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use std::time::Duration;
 
 /// Default Hermes gateway address (loopback only).
@@ -17,6 +18,11 @@ pub const DEFAULT_API_BASE: &str = "http://127.0.0.1:8642";
 /// Environment variable checked for the API key.
 /// The key is used server-side only and MUST NOT be sent to mobile clients.
 pub const DEFAULT_API_KEY_ENV: &str = "HERMES_API_KEY";
+
+/// Lifecycle requests must never be able to pin a bridge task forever after
+/// the TCP connection has been established. SSE intentionally does not use
+/// this deadline because its response body is the lifetime of the run.
+const LIFECYCLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 pub struct CapabilitiesResponse {
@@ -38,6 +44,7 @@ impl CapabilitiesResponse {
     pub fn validate_runs_contract(&self) -> Result<()> {
         for feature in [
             "run_submission",
+            "run_submission_idempotency",
             "run_status",
             "run_events_sse",
             "run_stop",
@@ -86,6 +93,44 @@ pub struct CreateRunResponse {
     pub run_id: String,
     #[serde(default, alias = "sessionId")]
     pub session_id: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct CreateRunError {
+    source: anyhow::Error,
+    ambiguous_acceptance: bool,
+}
+
+impl CreateRunError {
+    fn definitive(source: anyhow::Error) -> Self {
+        Self {
+            source,
+            ambiguous_acceptance: false,
+        }
+    }
+
+    fn ambiguous(source: anyhow::Error) -> Self {
+        Self {
+            source,
+            ambiguous_acceptance: true,
+        }
+    }
+
+    pub fn acceptance_is_ambiguous(&self) -> bool {
+        self.ambiguous_acceptance
+    }
+}
+
+impl fmt::Display for CreateRunError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for CreateRunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -157,6 +202,7 @@ pub struct HermesApiClient {
     client: Client,
     base_url: String,
     api_key: Option<String>,
+    lifecycle_request_timeout: Duration,
 }
 
 impl HermesApiClient {
@@ -169,7 +215,19 @@ impl HermesApiClient {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
+            lifecycle_request_timeout: LIFECYCLE_REQUEST_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn new_with_lifecycle_timeout(
+        base_url: &str,
+        api_key: Option<String>,
+        lifecycle_request_timeout: Duration,
+    ) -> Self {
+        let mut client = Self::new(base_url, api_key);
+        client.lifecycle_request_timeout = lifecycle_request_timeout;
+        client
     }
 
     fn authenticated(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -209,7 +267,8 @@ impl HermesApiClient {
         let response = self
             .authenticated(
                 self.client
-                    .get(format!("{}/v1/capabilities", self.base_url)),
+                    .get(format!("{}/v1/capabilities", self.base_url))
+                    .timeout(self.lifecycle_request_timeout),
             )
             .send()
             .await
@@ -227,18 +286,73 @@ impl HermesApiClient {
         Ok(capabilities)
     }
 
-    pub async fn create_run(&self, request: CreateRunRequest) -> Result<CreateRunResponse> {
-        let response = self
-            .authenticated(self.client.post(format!("{}/v1/runs", self.base_url)))
-            .json(&request)
-            .send()
-            .await
-            .context("POST /v1/runs")?;
-        Self::require_success(response, "create run")
-            .await?
-            .json()
-            .await
-            .context("parsing create run response")
+    pub async fn create_run(
+        &self,
+        request: CreateRunRequest,
+        idempotency_key: &str,
+    ) -> std::result::Result<CreateRunResponse, CreateRunError> {
+        let mut last_ambiguous = None;
+        for attempt in 0..2 {
+            let response = match self
+                .authenticated(
+                    self.client
+                        .post(format!("{}/v1/runs", self.base_url))
+                        .timeout(self.lifecycle_request_timeout),
+                )
+                .header("Idempotency-Key", idempotency_key)
+                .json(&request)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(error) if error.is_connect() && attempt == 0 => {
+                    return Err(CreateRunError::definitive(
+                        anyhow::Error::new(error).context("POST /v1/runs"),
+                    ));
+                }
+                Err(error) => {
+                    last_ambiguous = Some(
+                        anyhow::Error::new(error).context("POST /v1/runs acceptance is unknown"),
+                    );
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    continue;
+                }
+            };
+            if response.status().is_server_error() {
+                last_ambiguous = Some(
+                    Self::require_success(response, "create run")
+                        .await
+                        .expect_err("server-error response cannot be successful")
+                        .context(
+                            "Hermes may have accepted the idempotent run before its server error",
+                        ),
+                );
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                continue;
+            }
+            let response = Self::require_success(response, "create run")
+                .await
+                .map_err(CreateRunError::definitive)?;
+            match response.json().await {
+                Ok(run) => return Ok(run),
+                Err(error) => {
+                    last_ambiguous = Some(
+                        anyhow::Error::new(error)
+                            .context("parsing create run response after Hermes accepted it"),
+                    );
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+        Err(CreateRunError::ambiguous(last_ambiguous.unwrap_or_else(
+            || anyhow::anyhow!("POST /v1/runs acceptance is unknown"),
+        )))
     }
 
     pub async fn events_stream(&self, run_id: &str) -> Result<reqwest::Response> {
@@ -257,7 +371,8 @@ impl HermesApiClient {
         let response = self
             .authenticated(
                 self.client
-                    .get(format!("{}/v1/runs/{run_id}", self.base_url)),
+                    .get(format!("{}/v1/runs/{run_id}", self.base_url))
+                    .timeout(self.lifecycle_request_timeout),
             )
             .send()
             .await
@@ -273,7 +388,8 @@ impl HermesApiClient {
         let response = self
             .authenticated(
                 self.client
-                    .post(format!("{}/v1/runs/{run_id}/stop", self.base_url)),
+                    .post(format!("{}/v1/runs/{run_id}/stop", self.base_url))
+                    .timeout(self.lifecycle_request_timeout),
             )
             .send()
             .await
@@ -289,7 +405,8 @@ impl HermesApiClient {
         let response = self
             .authenticated(
                 self.client
-                    .post(format!("{}/v1/runs/{run_id}/approval", self.base_url)),
+                    .post(format!("{}/v1/runs/{run_id}/approval", self.base_url))
+                    .timeout(self.lifecycle_request_timeout),
             )
             .json(&serde_json::json!({ "choice": choice }))
             .send()
@@ -301,7 +418,11 @@ impl HermesApiClient {
 
     pub async fn create_session(&self, session_id: &str, model: Option<&str>) -> Result<String> {
         let response = self
-            .authenticated(self.client.post(format!("{}/api/sessions", self.base_url)))
+            .authenticated(
+                self.client
+                    .post(format!("{}/api/sessions", self.base_url))
+                    .timeout(self.lifecycle_request_timeout),
+            )
             .json(&serde_json::json!({ "id": session_id, "model": model }))
             .send()
             .await
@@ -389,6 +510,7 @@ mod tests {
             "runtime": {"tool_execution": "server", "split_runtime": false},
             "features": {
                 "run_submission": true,
+                "run_submission_idempotency": true,
                 "run_status": true,
                 "run_events_sse": true,
                 "run_stop": true,
@@ -444,7 +566,7 @@ mod tests {
                         serde_json::json!({
                             "runtime": {"tool_execution": "server", "split_runtime": false},
                             "features": {
-                                "run_submission": true, "run_status": true,
+                                "run_submission": true, "run_submission_idempotency": true, "run_status": true,
                                 "run_events_sse": true, "run_stop": true,
                                 "run_approval_response": true, "approval_events": true,
                                 "session_resources": true, "session_fork": true
@@ -503,13 +625,16 @@ mod tests {
             "session-1"
         );
         let run = client
-            .create_run(CreateRunRequest {
-                input: "hello".to_string(),
-                session_id: Some("session-1".to_string()),
-                instructions: Some("workspace".to_string()),
-                model: None,
-                conversation_history: vec![],
-            })
+            .create_run(
+                CreateRunRequest {
+                    input: "hello".to_string(),
+                    session_id: Some("session-1".to_string()),
+                    instructions: Some("workspace".to_string()),
+                    model: None,
+                    conversation_history: vec![],
+                },
+                "test-turn-1",
+            )
             .await
             .unwrap();
         assert_eq!(run.run_id, "run-1");
@@ -548,6 +673,110 @@ mod tests {
         let error = client.capabilities().await.unwrap_err().to_string();
         assert!(error.contains("401 Unauthorized"));
         assert!(error.contains("invalid API key"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_requests_have_a_bounded_response_deadline() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let client = HermesApiClient::new_with_lifecycle_timeout(
+            &format!("http://{address}"),
+            None,
+            Duration::from_millis(25),
+        );
+        let error = client.capabilities().await.unwrap_err().to_string();
+        assert!(error.contains("GET /v1/capabilities"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timed_out_run_submission_is_marked_acceptance_ambiguous() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let client = HermesApiClient::new_with_lifecycle_timeout(
+            &format!("http://{address}"),
+            None,
+            Duration::from_millis(25),
+        );
+        let error = client
+            .create_run(
+                CreateRunRequest {
+                    input: "mobile result".to_string(),
+                    session_id: Some("session-1".to_string()),
+                    instructions: None,
+                    model: None,
+                    conversation_history: vec![],
+                },
+                "test-turn-timeout",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.acceptance_is_ambiguous());
+        assert!(error.to_string().contains("acceptance is unknown"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_accepted_response_replays_identical_idempotent_run_submission() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first_socket, _) = listener.accept().await.unwrap();
+            let first_request = read_http_request(&mut first_socket).await;
+            assert!(first_request.contains("idempotency-key: stable-turn-key\r\n"));
+            drop(first_socket);
+
+            let (mut second_socket, _) = listener.accept().await.unwrap();
+            let second_request = read_http_request(&mut second_socket).await;
+            assert!(second_request.contains("idempotency-key: stable-turn-key\r\n"));
+            assert_eq!(
+                first_request.split("\r\n\r\n").nth(1),
+                second_request.split("\r\n\r\n").nth(1)
+            );
+            write_http_response(
+                &mut second_socket,
+                "202 Accepted",
+                "application/json",
+                "{\"run_id\":\"run-original\",\"status\":\"started\"}",
+            )
+            .await;
+        });
+        let client = HermesApiClient::new_with_lifecycle_timeout(
+            &format!("http://{address}"),
+            None,
+            Duration::from_secs(1),
+        );
+        let run = client
+            .create_run(
+                CreateRunRequest {
+                    input: "mobile result".to_string(),
+                    session_id: Some("session-1".to_string()),
+                    instructions: Some("device protocol".to_string()),
+                    model: None,
+                    conversation_history: vec![],
+                },
+                "stable-turn-key",
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.run_id, "run-original");
         server.await.unwrap();
     }
 }
