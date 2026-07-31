@@ -15,6 +15,7 @@ pub(super) fn install() -> anyhow::Result<()> {
     let log_path = paths::log_dir()?.join("daemon.log");
     let inherit_path = std::env::var("PATH").ok();
     let inherit_shell = std::env::var("SHELL").ok();
+    let inherit_hermes_home = std::env::var("HERMES_HOME").ok();
 
     write_plist(
         &plist_path,
@@ -22,6 +23,7 @@ pub(super) fn install() -> anyhow::Result<()> {
         &log_path,
         inherit_path.as_deref(),
         inherit_shell.as_deref(),
+        inherit_hermes_home.as_deref(),
     )?;
 
     let uid = current_uid();
@@ -127,6 +129,7 @@ pub(super) fn write_plist(
     log_path: &Path,
     inherit_path: Option<&str>,
     inherit_shell: Option<&str>,
+    inherit_hermes_home: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = plist_path.parent() {
         std::fs::create_dir_all(parent)
@@ -137,7 +140,13 @@ pub(super) fn write_plist(
             .with_context(|| format!("creating {}", parent.display()))?;
     }
 
-    let body = render_plist(exe, log_path, inherit_path, inherit_shell);
+    let body = render_plist(
+        exe,
+        log_path,
+        inherit_path,
+        inherit_shell,
+        inherit_hermes_home,
+    );
     let tmp = plist_path.with_extension("plist.tmp");
     std::fs::write(&tmp, body.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, plist_path)
@@ -150,6 +159,7 @@ fn render_plist(
     log_path: &Path,
     inherit_path: Option<&str>,
     inherit_shell: Option<&str>,
+    inherit_hermes_home: Option<&str>,
 ) -> String {
     let label = service_label();
     let exe = xml_escape(&exe.to_string_lossy());
@@ -172,6 +182,15 @@ fn render_plist(
         env_entries.push_str(&format!(
             "        <key>SHELL</key>\n        <string>{}</string>\n",
             xml_escape(shell)
+        ));
+    }
+    // Hermes profiles are selected by HERMES_HOME. Persist only the profile
+    // directory (never API keys) so a user service talks to the same Hermes
+    // profile that installed it.
+    if let Some(hermes_home) = inherit_hermes_home {
+        env_entries.push_str(&format!(
+            "        <key>HERMES_HOME</key>\n        <string>{}</string>\n",
+            xml_escape(hermes_home)
         ));
     }
     let env_block = if env_entries.is_empty() {
@@ -237,7 +256,7 @@ mod tests {
         let plist = tmp.join("dev.alleycat.alleycat.plist");
         let exe = PathBuf::from("/usr/local/bin/alleycat");
         let log = tmp.join("daemon.log");
-        write_plist(&plist, &exe, &log, None, None).expect("write_plist");
+        write_plist(&plist, &exe, &log, None, None, None).expect("write_plist");
         let body = std::fs::read_to_string(&plist).expect("read plist");
         assert!(body.contains("<string>dev.alleycat.alleycat</string>"));
         assert!(body.contains("<string>/usr/local/bin/alleycat</string>"));
@@ -265,6 +284,7 @@ mod tests {
             &log,
             Some("/Users/me/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin"),
             Some("/opt/homebrew/bin/fish"),
+            Some("/Users/me/.hermes/profiles/learnfold"),
         )
         .expect("write_plist");
         let body = std::fs::read_to_string(&plist).expect("read plist");
@@ -273,6 +293,8 @@ mod tests {
         assert!(body.contains("/Users/me/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin"));
         assert!(body.contains("<key>SHELL</key>"));
         assert!(body.contains("/opt/homebrew/bin/fish"));
+        assert!(body.contains("<key>HERMES_HOME</key>"));
+        assert!(body.contains("/Users/me/.hermes/profiles/learnfold"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -13,6 +13,7 @@ pub(super) fn install() -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("resolving current executable")?;
     let inherit_path = std::env::var("PATH").ok();
     let inherit_shell = std::env::var("SHELL").ok();
+    let inherit_hermes_home = std::env::var("HERMES_HOME").ok();
 
     if systemd_user_session_available() {
         let unit_path = paths::systemd_unit_path()?;
@@ -22,6 +23,7 @@ pub(super) fn install() -> anyhow::Result<()> {
             &exe,
             inherit_path.as_deref(),
             inherit_shell.as_deref(),
+            inherit_hermes_home.as_deref(),
         )?;
         run_systemctl(&["--user", "daemon-reload"])?;
         run_systemctl(&["--user", "enable", "--now", &unit_name])?;
@@ -88,12 +90,13 @@ pub(super) fn write_systemd_unit(
     exe: &Path,
     inherit_path: Option<&str>,
     inherit_shell: Option<&str>,
+    inherit_hermes_home: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = unit_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let body = render_systemd_unit(exe, inherit_path, inherit_shell);
+    let body = render_systemd_unit(exe, inherit_path, inherit_shell, inherit_hermes_home);
     let tmp = unit_path.with_extension("service.tmp");
     std::fs::write(&tmp, body.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, unit_path)
@@ -118,6 +121,7 @@ fn render_systemd_unit(
     exe: &Path,
     inherit_path: Option<&str>,
     inherit_shell: Option<&str>,
+    inherit_hermes_home: Option<&str>,
 ) -> String {
     let exe = exe.to_string_lossy();
     // systemd `--user` units inherit `DefaultEnvironment=` from `manager.conf`,
@@ -134,6 +138,12 @@ fn render_systemd_unit(
         env_line.push_str(&format!(
             "Environment=\"SHELL={}\"\n",
             systemd_escape(shell)
+        ));
+    }
+    if let Some(hermes_home) = inherit_hermes_home {
+        env_line.push_str(&format!(
+            "Environment=\"HERMES_HOME={}\"\n",
+            systemd_escape(hermes_home)
         ));
     }
     format!(
@@ -284,7 +294,7 @@ mod tests {
         let tmp = tempdir();
         let unit = tmp.join("alleycat.service");
         let exe = PathBuf::from("/opt/alleycat/bin/alleycat");
-        write_systemd_unit(&unit, &exe, None, None).expect("write unit");
+        write_systemd_unit(&unit, &exe, None, None, None).expect("write unit");
         let body = std::fs::read_to_string(&unit).expect("read unit");
         assert!(body.contains(&format!(
             "ExecStart=/opt/alleycat/bin/alleycat {DAEMON_SUBCOMMAND}"
@@ -308,11 +318,13 @@ mod tests {
             &exe,
             Some("/home/me/.local/bin:/usr/local/bin:/usr/bin"),
             Some("/usr/bin/fish"),
+            Some("/home/me/.hermes/profiles/learnfold"),
         )
         .expect("write unit");
         let body = std::fs::read_to_string(&unit).expect("read unit");
         assert!(body.contains("Environment=\"PATH=/home/me/.local/bin:/usr/local/bin:/usr/bin\""));
         assert!(body.contains("Environment=\"SHELL=/usr/bin/fish\""));
+        assert!(body.contains("Environment=\"HERMES_HOME=/home/me/.hermes/profiles/learnfold\""));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

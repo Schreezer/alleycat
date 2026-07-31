@@ -10,10 +10,12 @@
 //!   loopback address. Uses `/v1/runs` for turn creation and
 //!   `/v1/runs/{id}/events` (SSE) for streaming output.
 //!
-//! - **CLI fallback mode**: Spawns a `hermes` binary from PATH when the API
-//!   server is unavailable or disabled in config.
+//! - **CLI mode**: Explicitly spawns a `hermes` binary from PATH for
+//!   compatibility. This mode cannot provide reliable multi-turn continuity.
 //!
-//! - **Auto mode** (default): Attempts API first, falls back to CLI.
+//! - **Auto mode** (default): Requires the gateway API and reports a setup
+//!   error when it is unavailable instead of silently losing conversation
+//!   state through one-shot CLI invocations.
 
 mod api_client;
 mod bridge;
@@ -22,6 +24,7 @@ mod config;
 mod index;
 mod sse;
 mod state;
+mod turn_log;
 
 pub use bridge::HermesBridge;
 pub use config::{HermesBridgeConfig, HermesMode};
