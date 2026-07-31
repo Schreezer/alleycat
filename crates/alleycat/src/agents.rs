@@ -17,7 +17,9 @@ use alleycat_claude_bridge::ClaudeBridge;
 use alleycat_devin_bridge::DevinBridge;
 use alleycat_droid_bridge::DroidBridge;
 use alleycat_grok_bridge::GrokBridge;
-use alleycat_hermes_bridge::{HermesBridge, HermesBridgeConfig};
+use alleycat_hermes_bridge::{
+    HermesBridge, HermesBridgeConfig, authenticated_api_available as hermes_api_available,
+};
 use alleycat_opencode_bridge::OpencodeBridge;
 use alleycat_pi_bridge::PiBridge;
 use alleycat_shell_bridge::ShellBridge;
@@ -1001,14 +1003,6 @@ impl AgentManager {
         // continuity-safe integration boundary.
         enabled && hermes_api_available(&api_base).await
     }
-}
-
-async fn hermes_api_available(api_base: &str) -> bool {
-    let url = format!("{}/health", api_base.trim_end_matches('/'));
-    matches!(
-        tokio::time::timeout(Duration::from_millis(300), reqwest::get(url)).await,
-        Ok(Ok(response)) if response.status().is_success()
-    )
 }
 
 async fn reap_codex_stream_child(mut child: Child, label: &'static str) {
