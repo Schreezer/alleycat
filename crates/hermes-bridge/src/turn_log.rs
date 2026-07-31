@@ -81,7 +81,24 @@ impl TurnLog {
         self.persist_best_effort();
     }
 
+    #[cfg(test)]
     pub fn complete(&self, thread_id: &str, turn_id: &str, error: Option<String>, now: i64) {
+        let status = if error.is_some() {
+            TurnStatus::Failed
+        } else {
+            TurnStatus::Completed
+        };
+        self.complete_with_status(thread_id, turn_id, status, error, now);
+    }
+
+    pub fn complete_with_status(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        status: TurnStatus,
+        error: Option<String>,
+        now: i64,
+    ) {
         if let Some(turn) = self
             .inner
             .lock()
@@ -90,11 +107,7 @@ impl TurnLog {
             .get_mut(thread_id)
             .and_then(|turns| turns.iter_mut().rev().find(|turn| turn.id == turn_id))
         {
-            turn.status = if error.is_some() {
-                TurnStatus::Failed
-            } else {
-                TurnStatus::Completed
-            };
+            turn.status = status;
             turn.error = error.map(|message| TurnError {
                 message,
                 codex_error_info: None,
@@ -102,6 +115,21 @@ impl TurnLog {
             });
             turn.completed_at = Some(now);
         }
+        self.persist_best_effort();
+    }
+
+    pub fn fork_thread(&self, source_thread_id: &str, target_thread_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let source = inner
+            .threads
+            .get(source_thread_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|turn| turn.status != TurnStatus::InProgress)
+            .collect();
+        inner.threads.insert(target_thread_id.to_string(), source);
+        drop(inner);
         self.persist_best_effort();
     }
 
@@ -165,5 +193,16 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].status, TurnStatus::Completed);
         assert_eq!(turns[0].items.len(), 1);
+    }
+
+    #[test]
+    fn fork_thread_copies_history_without_linking_future_mutations() {
+        let log = TurnLog::new_in_memory();
+        log.start("parent", "turn-1", 10);
+        log.complete("parent", "turn-1", None, 20);
+        log.fork_thread("parent", "child");
+        log.start("child", "turn-2", 30);
+        assert_eq!(log.turns("parent").len(), 1);
+        assert_eq!(log.turns("child").len(), 2);
     }
 }

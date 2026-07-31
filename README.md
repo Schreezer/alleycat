@@ -65,7 +65,7 @@ The daemon talks to the CLI over a Unix domain socket on macOS/Linux and a per-u
 | `opencode` | Yes, one shared backend | Lazy spawn of `opencode serve --port=auto --auth-token=auto` on first connect, gated on `/global/health`. Or set `OPENCODE_BRIDGE_BACKEND_URL` to point at an existing instance. |
 | `claude` | Yes, per codex thread | `ClaudePool` spawns `claude -p --input-format stream-json --output-format stream-json --session-id <thread_id> --dangerously-skip-permissions` on demand. Same 16-cap, 10-minute idle reap, LRU eviction as pi. Sessions resume on next access via `--resume <thread_id>`. |
 | `droid` | Yes, per codex thread | Spawns `droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc --cwd <cwd>` and translates Factory session notifications into the codex app-server wire. |
-| `hermes` | Yes, one turn per request | Uses the stock Hermes gateway API (`/health`, `/v1/runs`, `/v1/runs/{id}/events`, `/v1/runs/{id}/stop`). The bridge persists its Codex-shaped turn projection and supplies prior conversation history on every run. Auto mode fails clearly when the gateway is unavailable instead of silently starting a stateless CLI conversation. API keys stay on the host and are never sent to paired clients. |
+| `hermes` | Yes, one turn per request | Uses the stock authenticated Hermes gateway contract (`/v1/capabilities`, Runs status/SSE/approval/stop, and native session fork). The bridge persists its Codex-shaped turn projection, supplies prior conversation history, preserves split UTF-8 stream chunks, reconciles premature SSE EOF against run status, and confirms cancellation before reporting it. CLI one-shot mode is rejected for stateful threads. Hermes tools run in the gateway's configured `terminal.cwd`; unsupported per-run cwd overrides fail explicitly. API keys stay on the host and are never sent to paired clients. |
 
 ## Pair payload
 
@@ -180,7 +180,7 @@ The workspace crates are:
 - `crates/opencode-bridge` — single shared `opencode serve` backend wrapped in the same JSON-RPC surface.
 - `crates/claude-bridge` — `claude -p --output-format stream-json` process pool wrapped in the same JSON-RPC surface (one claude process per codex thread).
 - `crates/droid-bridge` — Factory Droid `stream-jsonrpc` process wrapper plus codex-shaped turn/tool translation (one droid process per codex thread).
-- `crates/hermes-bridge` — stock-Hermes API/CLI adapter that exposes Hermes as the codex app-server JSON-RPC surface for Alleycat clients.
+- `crates/hermes-bridge` — authenticated stock-Hermes API adapter that exposes Hermes as the codex app-server JSON-RPC surface for Alleycat clients.
 - `crates/claude-remote-control` — auxiliary Claude remote-control protocol support.
 
 Releases are produced from the [`litter`](https://github.com/dnakov/litter) repo, which carries this repo as a submodule under `shared/third_party/alleycat` and runs [`dist`](https://github.com/axodotdev/cargo-dist) against the `kittylitter` wrapper to build platform release artifacts and publish the npm package. Homebrew, shell installer, PowerShell installer, and MSI publishing are disabled in litter's release config right now. To cut a release: bump `version` in the root `Cargo.toml` here, push, then bump the submodule pin in litter and tag `vX.Y.Z` there.

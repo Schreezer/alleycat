@@ -48,9 +48,14 @@ use alleycat_codex_proto::thread::{
     ThreadResumeResponse, ThreadRollbackParams, ThreadSetNameParams, ThreadSetNameResponse,
     ThreadStartParams, ThreadStartResponse, ThreadTurnsListParams, ThreadTurnsListResponse, Turn,
 };
-use alleycat_codex_proto::turn::{TurnInterruptResponse, TurnStartParams, TurnStartResponse};
+use alleycat_codex_proto::turn::{
+    TurnInterruptParams, TurnInterruptResponse, TurnStartParams, TurnStartResponse,
+};
 
-use crate::api_client::{CreateRunMessage, CreateRunRequest, DEFAULT_API_KEY_ENV, HermesApiClient};
+use crate::api_client::{
+    CreateRunMessage, CreateRunRequest, HermesApiClient, HermesApiError, HermesEvent,
+    capabilities_support_runs, discover_api_key,
+};
 use crate::config::HermesBridgeConfig;
 use crate::index::{HermesBinding, ThreadIndex};
 use crate::state::{ActiveTurn, TurnState};
@@ -84,41 +89,89 @@ fn error_response(code: i64, message: &str) -> Result<Value, JsonRpcError> {
     Err(rpc_error(code, message))
 }
 
+fn api_rpc_error(context: &str, error: &HermesApiError) -> JsonRpcError {
+    let code = match error.status().map(|status| status.as_u16()) {
+        Some(400) => -32602,
+        Some(401 | 403) => -32001,
+        Some(404) => -32004,
+        Some(409) => -32009,
+        Some(429) => -32029,
+        Some(500..=599) => -32603,
+        _ => -32603,
+    };
+    JsonRpcError {
+        code,
+        message: format!("{context}: {error}"),
+        data: Some(json!({
+            "hermesCode": error.code(),
+            "httpStatus": error.status().map(|status| status.as_u16()),
+            "retryAfter": error.retry_after(),
+        })),
+    }
+}
+
 fn to_value<T: serde::Serialize>(value: T) -> Result<Value, JsonRpcError> {
     serde_json::to_value(value).map_err(|e| rpc_error(-32603, format!("serialize response: {e}")))
 }
 
-fn default_cwd() -> String {
-    std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/tmp".to_string())
+fn yaml_scalar(value: &str) -> String {
+    let value = value.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        })
+        .unwrap_or(value)
+        .to_string()
 }
 
-fn read_hermes_api_key() -> Option<String> {
+fn configured_gateway_cwd() -> String {
+    if let Ok(cwd) = std::env::var("TERMINAL_CWD")
+        && !cwd.trim().is_empty()
+        && !matches!(cwd.trim(), "." | "auto" | "cwd")
+    {
+        return cwd;
+    }
+    let home = BaseDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     let hermes_home = std::env::var_os("HERMES_HOME")
         .map(PathBuf::from)
-        .or_else(|| BaseDirs::new().map(|dirs| dirs.home_dir().join(".hermes")))?;
-    let contents = std::fs::read_to_string(hermes_home.join(".env")).ok()?;
-    contents.lines().find_map(|line| {
-        let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
-        let (key, value) = line.split_once('=')?;
-        if key.trim() != "API_SERVER_KEY" {
-            return None;
+        .unwrap_or_else(|| home.join(".hermes"));
+    let mut in_terminal = false;
+    let mut backend = "local".to_string();
+    let mut configured = None;
+    if let Ok(contents) = std::fs::read_to_string(hermes_home.join("config.yaml")) {
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indentation = line.len() - line.trim_start().len();
+            if indentation == 0 {
+                in_terminal = trimmed == "terminal:";
+                continue;
+            }
+            if !in_terminal {
+                continue;
+            }
+            if let Some(value) = trimmed.strip_prefix("backend:") {
+                backend = yaml_scalar(value);
+            } else if let Some(value) = trimmed.strip_prefix("cwd:") {
+                configured = Some(yaml_scalar(value));
+            }
         }
-        let value = value.trim();
-        let unquoted = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .or_else(|| {
-                value
-                    .strip_prefix('\'')
-                    .and_then(|value| value.strip_suffix('\''))
-            })
-            .unwrap_or(value)
-            .trim();
-        (!unquoted.is_empty()).then(|| unquoted.to_string())
-    })
+    }
+    match configured.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() && !matches!(value, "." | "auto" | "cwd") => {
+            value.to_string()
+        }
+        _ if backend.eq_ignore_ascii_case("local") => home.to_string_lossy().to_string(),
+        _ => std::env::var("MESSAGING_CWD").unwrap_or_else(|_| "/workspace".to_string()),
+    }
 }
 
 fn user_text(input: &[UserInput]) -> String {
@@ -166,13 +219,6 @@ fn in_progress_turn(turn_id: &str) -> Turn {
     }
 }
 
-fn completed_turn(turn_id: &str) -> Turn {
-    let mut turn = in_progress_turn(turn_id);
-    turn.status = TurnStatus::Completed;
-    turn.completed_at = Some(epoch_ms());
-    turn
-}
-
 #[derive(Clone)]
 pub struct HermesBridge {
     config: HermesBridgeConfig,
@@ -180,6 +226,13 @@ pub struct HermesBridge {
     state: Arc<TurnState>,
     turns: Arc<TurnLog>,
     api_client: Arc<HermesApiClient>,
+    gateway_cwd: String,
+}
+
+enum PumpTerminal {
+    Completed,
+    Failed(String),
+    Interrupted(String),
 }
 
 impl HermesBridge {
@@ -191,10 +244,7 @@ impl HermesBridge {
                 crate::api_client::DEFAULT_API_BASE.to_string()
             }
         };
-        let api_key = std::env::var(DEFAULT_API_KEY_ENV)
-            .or_else(|_| std::env::var("API_SERVER_KEY"))
-            .ok()
-            .or_else(read_hermes_api_key);
+        let api_key = discover_api_key();
         let index = config
             .state_dir
             .as_ref()
@@ -211,10 +261,11 @@ impl HermesBridge {
             state: Arc::new(TurnState::new()),
             turns: Arc::new(turns),
             api_client: Arc::new(HermesApiClient::new(&api_base, api_key)),
+            gateway_cwd: configured_gateway_cwd(),
         }
     }
 
-    fn binding_to_thread(binding: &HermesBinding) -> Thread {
+    fn binding_to_thread(&self, binding: &HermesBinding) -> Thread {
         let now = epoch_ms();
         Thread {
             id: binding.thread_id.clone(),
@@ -231,7 +282,7 @@ impl HermesBridge {
             },
             status: ThreadStatus::Idle,
             path: None,
-            cwd: binding.cwd.clone().unwrap_or_else(default_cwd),
+            cwd: self.gateway_cwd.clone(),
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
             source: SessionSource::AppServer,
             thread_source: None,
@@ -276,6 +327,7 @@ impl HermesBridge {
         self.turns.push_item(thread_id, turn_id, item);
     }
 
+    #[cfg(test)]
     fn complete_logged_turn(&self, thread_id: &str, turn_id: &str, error: Option<String>) {
         self.turns.complete(thread_id, turn_id, error, epoch_ms());
     }
@@ -456,7 +508,9 @@ impl HermesBridge {
         let now = epoch_ms();
         let thread_id = format!("thread_{}", random_hex(12));
         let session_id = format!("ses_{}", random_hex(12));
-        let cwd = p.cwd.clone().unwrap_or_else(default_cwd);
+        // Stock Hermes runs execute tools in the gateway's configured
+        // terminal.cwd; `/v1/runs` does not negotiate a per-run cwd.
+        let cwd = self.gateway_cwd.clone();
         let binding = HermesBinding {
             thread_id: thread_id.clone(),
             hermes_session_id: session_id,
@@ -471,7 +525,7 @@ impl HermesBridge {
         };
         self.index.upsert(binding.clone());
         self.persist_index()?;
-        let thread = Self::binding_to_thread(&binding);
+        let thread = self.binding_to_thread(&binding);
         let _ = ctx.notifier().send_notification(
             "thread/started",
             ThreadStartedNotification {
@@ -508,13 +562,11 @@ impl HermesBridge {
         let Some(mut binding) = self.index.get_by_thread(&p.thread_id) else {
             return error_response(-32602, "thread not found");
         };
-        if let Some(cwd) = p.cwd.clone() {
-            binding.cwd = Some(cwd);
-            binding.updated_at = epoch_ms();
-            self.index.upsert(binding.clone());
-            self.persist_index()?;
-        }
-        let mut thread = Self::binding_to_thread(&binding);
+        binding.cwd = Some(self.gateway_cwd.clone());
+        binding.updated_at = epoch_ms();
+        self.index.upsert(binding.clone());
+        self.persist_index()?;
+        let mut thread = self.binding_to_thread(&binding);
         if !p.exclude_turns {
             thread.turns = self.logged_turns(&p.thread_id);
         }
@@ -535,21 +587,43 @@ impl HermesBridge {
         };
         let now = epoch_ms();
         let thread_id = format!("thread_{}", random_hex(12));
+        let requested_session_id = format!("ses_{}", random_hex(12));
+        let fork_title = parent.name.clone().map(|name| format!("{name} (fork)"));
+        let hermes_session_id = match self
+            .api_client
+            .fork_session(
+                &parent.hermes_session_id,
+                &requested_session_id,
+                fork_title.as_deref(),
+            )
+            .await
+        {
+            Ok(session_id) => session_id,
+            // A thread can be forked before its first run has materialized a
+            // Hermes SessionDB row. A fresh session plus the copied
+            // authoritative bridge history still creates a real divergence;
+            // never reuse the parent's mutable session id.
+            Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                requested_session_id
+            }
+            Err(error) => return Err(api_rpc_error("Hermes session fork failed", &error)),
+        };
         let binding = HermesBinding {
             thread_id: thread_id.clone(),
-            hermes_session_id: parent.hermes_session_id.clone(),
+            hermes_session_id,
             model: p.model.clone().or(parent.model.clone()),
             created_at: now,
             updated_at: now,
             preview: parent.preview.clone(),
-            cwd: p.cwd.clone().or(parent.cwd.clone()),
-            name: parent.name.clone().map(|name| format!("{name} (fork)")),
+            cwd: Some(self.gateway_cwd.clone()),
+            name: fork_title,
             forked_from_id: Some(parent.thread_id.clone()),
             archived: false,
         };
         self.index.upsert(binding.clone());
         self.persist_index()?;
-        let thread = Self::binding_to_thread(&binding);
+        self.turns.fork_thread(&parent.thread_id, &thread_id);
+        let thread = self.binding_to_thread(&binding);
         let _ = ctx.notifier().send_notification(
             "thread/started",
             ThreadStartedNotification {
@@ -603,7 +677,7 @@ impl HermesBridge {
             },
         );
         to_value(alleycat_codex_proto::thread::ThreadUnarchiveResponse {
-            thread: Self::binding_to_thread(&binding),
+            thread: self.binding_to_thread(&binding),
         })
     }
 
@@ -679,7 +753,10 @@ impl HermesBridge {
                         .contains(&needle)
             });
         }
-        let threads = bindings.iter().map(Self::binding_to_thread).collect();
+        let threads = bindings
+            .iter()
+            .map(|binding| self.binding_to_thread(binding))
+            .collect();
         to_value(ThreadListResponse {
             data: threads,
             next_cursor: None,
@@ -703,7 +780,7 @@ impl HermesBridge {
             .map_err(|e| rpc_error(-32602, format!("Invalid params: {e}")))?;
         match self.index.get_by_thread(&p.thread_id) {
             Some(binding) => {
-                let mut thread = Self::binding_to_thread(&binding);
+                let mut thread = self.binding_to_thread(&binding);
                 if p.include_turns {
                     thread.turns = self.logged_turns(&p.thread_id);
                 }
@@ -749,6 +826,18 @@ impl HermesBridge {
             .index
             .get_by_thread(&thread_id)
             .ok_or_else(|| rpc_error(-32602, "thread not found"))?;
+        if let Some(requested_cwd) = p.cwd.as_ref()
+            && requested_cwd != &PathBuf::from(&self.gateway_cwd)
+        {
+            return error_response(
+                -32602,
+                &format!(
+                    "Hermes tools execute in the gateway workspace `{}`; per-run cwd `{}` is not supported by stock Hermes. Update the Hermes terminal.cwd or use the server workspace returned by thread/start.",
+                    self.gateway_cwd,
+                    requested_cwd.display()
+                ),
+            );
+        }
         let session_id = binding.hermes_session_id.clone();
         self.start_logged_turn(&thread_id, &turn_id);
         self.state.insert(
@@ -795,18 +884,13 @@ impl HermesBridge {
                 self.dispatch_turn_api(ctx, &thread_id, &turn_id, &session_id, &p)
                     .await
             }
-            crate::config::HermesMode::Auto { .. } => {
-                if self
-                    .api_client
-                    .health()
-                    .await
-                    .map(|h| h.status == "ok")
-                    .unwrap_or(false)
-                {
+            crate::config::HermesMode::Auto { .. } => match self.api_client.capabilities().await {
+                Ok(capabilities) if capabilities_support_runs(&capabilities) => {
                     self.dispatch_turn_api(ctx, &thread_id, &turn_id, &session_id, &p)
                         .await
-                } else {
-                    let message = "Hermes gateway API is unavailable. Re-run the Learnfold setup prompt to enable the authenticated local gateway; the bridge will not fall back to a stateless CLI session.".to_string();
+                }
+                Ok(_) => {
+                    let message = "The authenticated Hermes gateway is missing required Runs API lifecycle capabilities. Upgrade Hermes Agent and retry setup.".to_string();
                     self.emit_turn_completed(
                         ctx,
                         &thread_id,
@@ -817,9 +901,24 @@ impl HermesBridge {
                     .await;
                     error_response(-32603, &message)
                 }
-            }
+                Err(error) => {
+                    let rpc = api_rpc_error("Hermes authenticated capability check failed", &error);
+                    self.emit_turn_completed(
+                        ctx,
+                        &thread_id,
+                        &turn_id,
+                        None,
+                        Some(rpc.message.clone()),
+                    )
+                    .await;
+                    Err(rpc)
+                }
+            },
             crate::config::HermesMode::Cli { .. } => {
-                self.dispatch_turn_cli(ctx, &thread_id, &turn_id, &p).await
+                let message = "Hermes CLI one-shot mode does not expose a reliable session identifier and cannot provide stateful Learnfold threads. Enable the authenticated Hermes gateway with the one-command setup prompt.".to_string();
+                self.emit_turn_completed(ctx, &thread_id, &turn_id, None, Some(message.clone()))
+                    .await;
+                error_response(-32603, &message)
             }
         }
     }
@@ -833,15 +932,39 @@ impl HermesBridge {
         _ctx: &Conn,
         params: Value,
     ) -> Result<Value, JsonRpcError> {
-        let thread_id = params.get("threadId").and_then(Value::as_str).unwrap_or("");
-        if let Some(active) = self
+        let p: TurnInterruptParams = serde_json::from_value(params)
+            .map_err(|error| rpc_error(-32602, format!("Invalid params: {error}")))?;
+        let active = self
             .state
-            .remove(thread_id)
-            .and_then(|active| active.run_id)
-        {
-            let _ = self.api_client.stop_run(&active).await;
+            .get(&p.thread_id)
+            .ok_or_else(|| rpc_error(-32602, "no active Hermes turn"))?;
+        if active.turn_id != p.turn_id {
+            return error_response(-32602, "turnId does not match the active Hermes turn");
         }
-        to_value(TurnInterruptResponse::default())
+        let run_id = active
+            .run_id
+            .ok_or_else(|| rpc_error(-32602, "Hermes run is still launching"))?;
+        self.api_client
+            .stop_run(&run_id)
+            .await
+            .map_err(|error| api_rpc_error("Hermes stop failed", &error))?;
+        // `/stop` acknowledges `stopping`, not terminal completion. Keep the
+        // active mapping and confirm Hermes' authoritative terminal state.
+        for _ in 0..30 {
+            let status = self
+                .api_client
+                .run_status(&run_id)
+                .await
+                .map_err(|error| api_rpc_error("Hermes stop reconciliation failed", &error))?;
+            if status.is_terminal() {
+                return to_value(TurnInterruptResponse::default());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        return error_response(
+            -32603,
+            "Hermes accepted the stop request but did not reach a terminal state within 7.5 seconds",
+        );
     }
 
     async fn handle_review_start(
@@ -1167,29 +1290,19 @@ impl HermesBridge {
         params: &TurnStartParams,
     ) -> Result<Value, JsonRpcError> {
         let text = user_text(&params.input);
-        let cwd = params
-            .cwd
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| {
-                self.index
-                    .get_by_thread(thread_id)
-                    .and_then(|binding| binding.cwd)
-            });
         let request = CreateRunRequest {
             input: text,
             session_id: Some(session_id.to_string()),
-            cwd,
             model: params.model.clone(),
             conversation_history: self.conversation_history(thread_id, turn_id),
         };
         let run = match self.api_client.create_run(request).await {
             Ok(run) => run,
-            Err(e) => {
-                let message = format!("Hermes API error: {e}");
-                self.emit_turn_completed(ctx, thread_id, turn_id, None, Some(message.clone()))
+            Err(error) => {
+                let rpc = api_rpc_error("Hermes run creation failed", &error);
+                self.emit_turn_completed(ctx, thread_id, turn_id, None, Some(rpc.message.clone()))
                     .await;
-                return error_response(-32603, &message);
+                return Err(rpc);
             }
         };
         if let Some(ref hermes_session_id) = run.session_id {
@@ -1217,7 +1330,10 @@ impl HermesBridge {
         self.emit_agent_started(ctx, thread_id, turn_id, &agent_item_id)
             .await;
         let response_turn = in_progress_turn(turn_id);
-        let auto_approve = matches!(params.approval_policy.as_ref(), Some(AskForApproval::Never));
+        let approval_policy = params
+            .approval_policy
+            .clone()
+            .unwrap_or(AskForApproval::Never);
         let bridge = self.clone();
         let ctx = ctx.clone();
         let thread_id = thread_id.to_string();
@@ -1230,7 +1346,7 @@ impl HermesBridge {
                     turn_id,
                     agent_item_id,
                     run.run_id,
-                    auto_approve,
+                    approval_policy,
                 )
                 .await;
         });
@@ -1246,14 +1362,14 @@ impl HermesBridge {
         turn_id: String,
         agent_item_id: String,
         run_id: String,
-        auto_approve: bool,
+        approval_policy: AskForApproval,
     ) {
         let mut full_text = String::new();
-        let mut terminal = false;
+        let mut terminal: Option<PumpTerminal> = None;
         let resp = match self.api_client.events_stream(&run_id).await {
             Ok(resp) => resp,
-            Err(e) => {
-                let message = format!("Hermes events error: {e}");
+            Err(error) => {
+                let message = api_rpc_error("Hermes event subscription failed", &error).message;
                 self.emit_agent_completed(&ctx, &thread_id, &turn_id, &agent_item_id, "")
                     .await;
                 self.emit_turn_completed(&ctx, &thread_id, &turn_id, None, Some(message))
@@ -1261,177 +1377,230 @@ impl HermesBridge {
                 return;
             }
         };
-        let mut body = String::new();
+        let mut decoder = crate::sse::SseDecoder::default();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let bytes = match chunk {
                 Ok(bytes) => bytes,
-                Err(e) => {
-                    let message = format!("Hermes SSE error: {e}");
-                    self.emit_agent_completed(
+                Err(error) => {
+                    terminal = Some(PumpTerminal::Failed(format!(
+                        "Hermes SSE transport failed: {error}"
+                    )));
+                    break;
+                }
+            };
+            let events = match decoder.push(&bytes) {
+                Ok(events) => events,
+                Err(message) => {
+                    terminal = Some(PumpTerminal::Failed(message));
+                    break;
+                }
+            };
+            for event in events {
+                if let Some(outcome) = self
+                    .handle_api_event(
                         &ctx,
                         &thread_id,
                         &turn_id,
                         &agent_item_id,
-                        &full_text,
+                        &run_id,
+                        &approval_policy,
+                        &mut full_text,
+                        event,
                     )
-                    .await;
-                    self.emit_turn_completed(&ctx, &thread_id, &turn_id, None, Some(message))
-                        .await;
-                    return;
-                }
-            };
-            body.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(idx) = body.find("\n\n") {
-                let complete = body[..idx + 2].to_string();
-                body = body[idx + 2..].to_string();
-                for event in crate::sse::parse_sse_frames(&complete) {
-                    if let Some(delta) = event.message_delta() {
-                        full_text.push_str(&delta);
-                        self.emit_agent_delta(&ctx, &thread_id, &turn_id, &agent_item_id, &delta)
-                            .await;
-                    } else if let Some(error) = event.terminal_error() {
-                        self.emit_agent_completed(
-                            &ctx,
-                            &thread_id,
-                            &turn_id,
-                            &agent_item_id,
-                            &full_text,
-                        )
-                        .await;
-                        self.emit_turn_completed(
-                            &ctx,
-                            &thread_id,
-                            &turn_id,
-                            None,
-                            Some(format!("Hermes API error: {error}")),
-                        )
-                        .await;
-                        return;
-                    } else if event.event == "approval.request" {
-                        if auto_approve {
-                            if let Err(e) = self.api_client.approve_run_once(&run_id).await {
-                                let message = format!("Hermes approval error: {e}");
-                                self.emit_agent_completed(
-                                    &ctx,
-                                    &thread_id,
-                                    &turn_id,
-                                    &agent_item_id,
-                                    &full_text,
-                                )
-                                .await;
-                                self.emit_turn_completed(
-                                    &ctx,
-                                    &thread_id,
-                                    &turn_id,
-                                    None,
-                                    Some(message),
-                                )
-                                .await;
-                                return;
-                            }
-                        } else if !auto_approve {
-                            self.emit_agent_completed(
-                                &ctx,
-                                &thread_id,
-                                &turn_id,
-                                &agent_item_id,
-                                &full_text,
-                            )
-                            .await;
-                            self.emit_turn_completed(
-                                &ctx,
-                                &thread_id,
-                                &turn_id,
-                                None,
-                                Some("Hermes approval required".to_string()),
-                            )
-                            .await;
-                            return;
-                        }
-                    } else if event.is_terminal_success() {
-                        if full_text.is_empty()
-                            && let Some(output) = event.data.get("output").and_then(Value::as_str)
-                        {
-                            full_text.push_str(output);
-                            self.emit_agent_delta(
-                                &ctx,
-                                &thread_id,
-                                &turn_id,
-                                &agent_item_id,
-                                output,
-                            )
-                            .await;
-                        }
-                        terminal = true;
-                    }
-                }
-                if terminal {
+                    .await
+                {
+                    terminal = Some(outcome);
                     break;
                 }
             }
-            if terminal {
+            if terminal.is_some() {
                 break;
             }
         }
-        if !terminal && !body.trim().is_empty() {
-            for event in crate::sse::parse_sse_frames(&body) {
-                if let Some(delta) = event.message_delta() {
-                    full_text.push_str(&delta);
-                    self.emit_agent_delta(&ctx, &thread_id, &turn_id, &agent_item_id, &delta)
-                        .await;
+        if terminal.is_none() {
+            match decoder.finish() {
+                Ok(events) => {
+                    for event in events {
+                        if let Some(outcome) = self
+                            .handle_api_event(
+                                &ctx,
+                                &thread_id,
+                                &turn_id,
+                                &agent_item_id,
+                                &run_id,
+                                &approval_policy,
+                                &mut full_text,
+                                event,
+                            )
+                            .await
+                        {
+                            terminal = Some(outcome);
+                            break;
+                        }
+                    }
                 }
+                Err(message) => terminal = Some(PumpTerminal::Failed(message)),
             }
+        }
+        if terminal.is_none() {
+            terminal = Some(
+                self.reconcile_run_terminal(
+                    &ctx,
+                    &thread_id,
+                    &turn_id,
+                    &agent_item_id,
+                    &run_id,
+                    &mut full_text,
+                )
+                .await,
+            );
         }
         self.emit_agent_completed(&ctx, &thread_id, &turn_id, &agent_item_id, &full_text)
             .await;
-        self.emit_turn_completed(&ctx, &thread_id, &turn_id, Some(&full_text), None)
-            .await;
+        match terminal.expect("terminal outcome is set") {
+            PumpTerminal::Completed => {
+                self.emit_turn_completed(&ctx, &thread_id, &turn_id, Some(&full_text), None)
+                    .await;
+            }
+            PumpTerminal::Failed(message) => {
+                self.emit_turn_completed(&ctx, &thread_id, &turn_id, None, Some(message))
+                    .await;
+            }
+            PumpTerminal::Interrupted(message) => {
+                self.emit_turn_interrupted(&ctx, &thread_id, &turn_id, message)
+                    .await;
+            }
+        }
     }
 
-    async fn dispatch_turn_cli(
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_api_event(
         &self,
         ctx: &Conn,
         thread_id: &str,
         turn_id: &str,
-        params: &TurnStartParams,
-    ) -> Result<Value, JsonRpcError> {
-        let text = user_text(&params.input);
-        let binding = self.index.get_by_thread(thread_id);
-        let (bin, session_id) = match &self.config.mode {
-            crate::config::HermesMode::Cli { bin }
-            | crate::config::HermesMode::Auto { bin, .. } => (
-                bin.clone().unwrap_or_else(|| "hermes".to_string()),
-                binding.as_ref().map(|b| b.hermes_session_id.clone()),
-            ),
-            crate::config::HermesMode::Api { .. } => ("hermes".to_string(), None),
-        };
-        let cwd = params
-            .cwd
-            .clone()
-            .or_else(|| binding.and_then(|b| b.cwd.map(PathBuf::from)));
-        match crate::cli_adapter::run_hermes_cli(&bin, &text, session_id.as_deref(), cwd.as_ref())
-            .await
-        {
-            Ok(output) => {
-                self.emit_synthetic_completion(ctx, thread_id, turn_id, &output)
-                    .await;
-                to_value(TurnStartResponse {
-                    turn: completed_turn(turn_id),
-                })
-            }
-            Err(e) => {
-                self.emit_turn_completed(
-                    ctx,
+        agent_item_id: &str,
+        run_id: &str,
+        approval_policy: &AskForApproval,
+        full_text: &mut String,
+        event: HermesEvent,
+    ) -> Option<PumpTerminal> {
+        if let Some(delta) = event.message_delta() {
+            full_text.push_str(&delta);
+            self.emit_agent_delta(ctx, thread_id, turn_id, agent_item_id, &delta)
+                .await;
+            return None;
+        }
+        if event.event == "approval.request" {
+            let choice = if matches!(approval_policy, AskForApproval::Never) {
+                Ok("once")
+            } else {
+                crate::approval::request_client_approval(
+                    ctx.notifier(),
                     thread_id,
                     turn_id,
-                    None,
-                    Some(format!("Hermes CLI error: {e}")),
+                    &event.data,
                 )
-                .await;
-                error_response(-32603, &format!("Hermes CLI error: {e}"))
+                .await
+            };
+            let choice = match choice {
+                Ok(choice) => choice,
+                Err(error) => {
+                    let _ = self.api_client.resolve_approval(run_id, "deny").await;
+                    let _ = self.api_client.stop_run(run_id).await;
+                    return Some(PumpTerminal::Failed(format!(
+                        "Hermes approval could not be resolved safely: {error}"
+                    )));
+                }
+            };
+            let choice = crate::approval::constrain_to_offered_choice(&event.data, choice);
+            if let Err(error) = self.api_client.resolve_approval(run_id, &choice).await {
+                let _ = self.api_client.stop_run(run_id).await;
+                return Some(PumpTerminal::Failed(
+                    api_rpc_error("Hermes approval response failed", &error).message,
+                ));
             }
+            return None;
         }
+        if event.is_terminal_success() {
+            if full_text.is_empty()
+                && let Some(output) = event.data.get("output").and_then(Value::as_str)
+            {
+                full_text.push_str(output);
+                self.emit_agent_delta(ctx, thread_id, turn_id, agent_item_id, output)
+                    .await;
+            }
+            return Some(PumpTerminal::Completed);
+        }
+        if event.is_cancelled() {
+            return Some(PumpTerminal::Interrupted(
+                event
+                    .terminal_error()
+                    .unwrap_or_else(|| "Hermes turn interrupted".to_string()),
+            ));
+        }
+        event
+            .terminal_error()
+            .map(|error| PumpTerminal::Failed(format!("Hermes run failed: {error}")))
+    }
+
+    async fn reconcile_run_terminal(
+        &self,
+        ctx: &Conn,
+        thread_id: &str,
+        turn_id: &str,
+        agent_item_id: &str,
+        run_id: &str,
+        full_text: &mut String,
+    ) -> PumpTerminal {
+        let mut last_status = "unknown".to_string();
+        for _ in 0..10 {
+            match self.api_client.run_status(run_id).await {
+                Ok(status) => {
+                    last_status = status.status.clone();
+                    if status.is_terminal() {
+                        if status.status == "completed" {
+                            if full_text.is_empty()
+                                && let Some(output) = status.output.as_deref()
+                            {
+                                full_text.push_str(output);
+                                self.emit_agent_delta(
+                                    ctx,
+                                    thread_id,
+                                    turn_id,
+                                    agent_item_id,
+                                    output,
+                                )
+                                .await;
+                            }
+                            return PumpTerminal::Completed;
+                        }
+                        if status.status == "cancelled" {
+                            return PumpTerminal::Interrupted(
+                                status
+                                    .error_message()
+                                    .unwrap_or_else(|| "Hermes turn interrupted".to_string()),
+                            );
+                        }
+                        return PumpTerminal::Failed(
+                            status
+                                .error_message()
+                                .unwrap_or_else(|| "Hermes run failed".to_string()),
+                        );
+                    }
+                }
+                Err(error) => {
+                    return PumpTerminal::Failed(
+                        api_rpc_error("Hermes terminal reconciliation failed", &error).message,
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        PumpTerminal::Failed(format!(
+            "Hermes event stream ended without a terminal event; authoritative run status remained `{last_status}`"
+        ))
     }
 
     async fn emit_user_message(
@@ -1544,6 +1713,35 @@ impl HermesBridge {
         } else {
             TurnStatus::Completed
         };
+        self.emit_turn_finished(ctx, thread_id, turn_id, status, error)
+            .await;
+    }
+
+    async fn emit_turn_interrupted(
+        &self,
+        ctx: &Conn,
+        thread_id: &str,
+        turn_id: &str,
+        message: String,
+    ) {
+        self.emit_turn_finished(
+            ctx,
+            thread_id,
+            turn_id,
+            TurnStatus::Interrupted,
+            Some(message),
+        )
+        .await;
+    }
+
+    async fn emit_turn_finished(
+        &self,
+        ctx: &Conn,
+        thread_id: &str,
+        turn_id: &str,
+        status: TurnStatus,
+        error: Option<String>,
+    ) {
         let turn = Turn {
             id: turn_id.to_string(),
             items: vec![],
@@ -1560,7 +1758,8 @@ impl HermesBridge {
             completed_at: Some(epoch_ms()),
             duration_ms: None,
         };
-        self.complete_logged_turn(thread_id, turn_id, error);
+        self.turns
+            .complete_with_status(thread_id, turn_id, status, error, epoch_ms());
         let _ = ctx.notifier().send_notification(
             "turn/completed",
             TurnCompletedNotification {
@@ -1569,23 +1768,5 @@ impl HermesBridge {
             },
         );
         self.state.remove(thread_id);
-    }
-
-    async fn emit_synthetic_completion(
-        &self,
-        ctx: &Conn,
-        thread_id: &str,
-        turn_id: &str,
-        text: &str,
-    ) {
-        let item_id = format!("item_{}", random_hex(8));
-        self.emit_agent_started(ctx, thread_id, turn_id, &item_id)
-            .await;
-        self.emit_agent_delta(ctx, thread_id, turn_id, &item_id, text)
-            .await;
-        self.emit_agent_completed(ctx, thread_id, turn_id, &item_id, text)
-            .await;
-        self.emit_turn_completed(ctx, thread_id, turn_id, Some(text), None)
-            .await;
     }
 }

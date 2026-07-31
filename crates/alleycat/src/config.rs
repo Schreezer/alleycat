@@ -194,7 +194,8 @@ impl Default for DroidAgentConfig {
 #[serde(default)]
 pub struct HermesAgentConfig {
     pub enabled: bool,
-    /// Hermes CLI binary used for fallback mode.
+    /// Legacy Hermes CLI path retained for configuration compatibility. The
+    /// bridge rejects stateful CLI turns because continuity cannot be proven.
     pub bin: String,
     /// Loopback Hermes gateway API base URL.
     pub api_base: String,
