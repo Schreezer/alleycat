@@ -1,7 +1,7 @@
 //! Hermes bridge for Alleycat.
 //!
 //! Implements the `alleycat_bridge_core::Bridge` trait to expose a Hermes Agent
-//! backend (via its gateway API or CLI fallback) as a codex app-server
+//! backend (via its gateway API or explicit compatibility-only CLI mode) as a codex app-server
 //! compatible JSON-RPC endpoint.
 //!
 //! # Modes
@@ -18,6 +18,7 @@
 //!   state through one-shot CLI invocations.
 
 mod api_client;
+mod approval;
 mod bridge;
 mod cli_adapter;
 mod config;

@@ -1,5 +1,6 @@
 //! Thread index — maps codex thread IDs to Hermes session IDs.
 
+use alleycat_codex_proto::common::{ApprovalsReviewer, AskForApproval};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,10 @@ pub struct HermesBinding {
     pub thread_id: String,
     pub hermes_session_id: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub approval_policy: Option<AskForApproval>,
+    #[serde(default)]
+    pub approvals_reviewer: Option<ApprovalsReviewer>,
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
@@ -25,6 +30,15 @@ pub struct HermesBinding {
     pub forked_from_id: Option<String>,
     #[serde(default)]
     pub archived: bool,
+}
+
+pub struct TurnBindingUpdate {
+    pub hermes_session_id: Option<String>,
+    pub model: Option<String>,
+    pub approval_policy: Option<AskForApproval>,
+    pub preview: Option<String>,
+    pub cwd: Option<String>,
+    pub updated_at: i64,
 }
 
 /// Persisted index structure.
@@ -179,34 +193,37 @@ impl ThreadIndex {
     pub fn update_after_turn(
         &self,
         thread_id: &str,
-        hermes_session_id: Option<String>,
-        model: Option<String>,
-        preview: Option<String>,
-        cwd: Option<String>,
-        updated_at: i64,
+        update: TurnBindingUpdate,
     ) -> Option<HermesBinding> {
         let mut inner = self.inner.lock().unwrap();
         let mut old_session_id = None;
         let mut new_session_id = None;
         let updated = {
             let binding = inner.by_thread.get_mut(thread_id)?;
-            if let Some(session_id) = hermes_session_id {
+            if let Some(session_id) = update.hermes_session_id {
                 old_session_id = Some(std::mem::replace(
                     &mut binding.hermes_session_id,
                     session_id.clone(),
                 ));
                 new_session_id = Some(session_id);
             }
-            if model.is_some() {
-                binding.model = model;
+            if update.model.is_some() {
+                binding.model = update.model;
             }
-            if preview.as_deref().is_some_and(|value| !value.is_empty()) {
-                binding.preview = preview;
+            if update.approval_policy.is_some() {
+                binding.approval_policy = update.approval_policy;
             }
-            if cwd.is_some() {
-                binding.cwd = cwd;
+            if update
+                .preview
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            {
+                binding.preview = update.preview;
             }
-            binding.updated_at = updated_at;
+            if update.cwd.is_some() {
+                binding.cwd = update.cwd;
+            }
+            binding.updated_at = update.updated_at;
             binding.clone()
         };
         if let Some(old) = old_session_id {
@@ -239,5 +256,61 @@ impl ThreadIndex {
 fn normalize_binding(binding: &mut HermesBinding) {
     if binding.updated_at == 0 {
         binding.updated_at = binding.created_at;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding() -> HermesBinding {
+        HermesBinding {
+            thread_id: "thread-1".to_string(),
+            hermes_session_id: "session-1".to_string(),
+            model: None,
+            approval_policy: Some(AskForApproval::OnRequest),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            created_at: 1,
+            updated_at: 1,
+            preview: None,
+            cwd: None,
+            name: None,
+            forked_from_id: None,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn turn_override_updates_sticky_approval_policy() {
+        let index = ThreadIndex::new_in_memory();
+        index.upsert(binding());
+        index.update_after_turn(
+            "thread-1",
+            TurnBindingUpdate {
+                hermes_session_id: None,
+                model: None,
+                approval_policy: Some(AskForApproval::Never),
+                preview: None,
+                cwd: None,
+                updated_at: 2,
+            },
+        );
+        assert_eq!(
+            index.get_by_thread("thread-1").unwrap().approval_policy,
+            Some(AskForApproval::Never)
+        );
+    }
+
+    #[test]
+    fn old_persisted_bindings_default_new_permission_fields() {
+        let binding: HermesBinding = serde_json::from_value(serde_json::json!({
+            "threadId": "thread-1",
+            "hermesSessionId": "session-1",
+            "model": null,
+            "createdAt": 1
+        }))
+        .unwrap();
+        assert!(binding.approval_policy.is_none());
+        assert!(binding.approvals_reviewer.is_none());
     }
 }

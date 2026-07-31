@@ -18,7 +18,8 @@ pub enum HermesMode {
         /// Path to the `hermes` binary; defaults to "hermes" in PATH.
         bin: Option<String>,
     },
-    /// Try API first; fall back to CLI if the gateway is unreachable.
+    /// Require the authenticated API. The optional CLI path is retained only
+    /// for explicit `Cli` mode; Auto never degrades into a stateless turn.
     Auto {
         api_base: String,
         bin: Option<String>,

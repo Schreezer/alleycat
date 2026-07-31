@@ -115,6 +115,23 @@ impl TurnLog {
             .unwrap_or_default()
     }
 
+    /// Copy the parent's completed projection into a new, independently
+    /// addressable thread. Subsequent writes never touch the parent.
+    pub fn fork(&self, source_thread_id: &str, fork_thread_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let turns = inner
+            .threads
+            .get(source_thread_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|turn| turn.status == TurnStatus::Completed)
+            .collect();
+        inner.threads.insert(fork_thread_id.to_string(), turns);
+        drop(inner);
+        self.persist_best_effort();
+    }
+
     fn persist_best_effort(&self) {
         if let Err(error) = self.persist() {
             tracing::warn!(%error, "failed to persist Hermes bridge turn log");
@@ -165,5 +182,17 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].status, TurnStatus::Completed);
         assert_eq!(turns[0].items.len(), 1);
+    }
+
+    #[test]
+    fn fork_is_an_independent_snapshot() {
+        let log = TurnLog::new_in_memory();
+        log.start("parent", "turn-1", 10);
+        log.complete("parent", "turn-1", None, 20);
+        log.start("parent", "still-running", 25);
+        log.fork("parent", "child");
+        log.start("child", "turn-2", 30);
+        assert_eq!(log.turns("parent").len(), 2);
+        assert_eq!(log.turns("child").len(), 2);
     }
 }

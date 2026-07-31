@@ -1,12 +1,11 @@
-//! Hermes gateway API client.
+//! Authenticated Hermes gateway API client.
 //!
-//! HTTP client for the Hermes gateway REST API:
-//!   - `GET  /health` — liveness probe
-//!   - `POST /v1/runs` — start a new run
-//!   - `GET  /v1/runs/{run_id}/events` — stream SSE events
-//!   - `POST /v1/runs/{run_id}/stop` — interrupt a running turn
+//! The bridge relies on Hermes' advertised `/v1/runs` and session-resource
+//! contract. Long-lived SSE requests deliberately have no total timeout;
+//! bounded waits are applied only to connection establishment and lifecycle
+//! reconciliation.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,32 +18,58 @@ pub const DEFAULT_API_BASE: &str = "http://127.0.0.1:8642";
 /// The key is used server-side only and MUST NOT be sent to mobile clients.
 pub const DEFAULT_API_KEY_ENV: &str = "HERMES_API_KEY";
 
-/// Response from `GET /health`.
 #[derive(Debug, Deserialize)]
-pub struct HealthResponse {
-    pub status: String,
+pub struct CapabilitiesResponse {
+    #[serde(default)]
+    pub runtime: RuntimeCapabilities,
+    #[serde(default)]
+    pub features: Value,
 }
 
-/// Request body for `POST /v1/runs`.
+#[derive(Debug, Default, Deserialize)]
+pub struct RuntimeCapabilities {
+    #[serde(default)]
+    pub tool_execution: String,
+    #[serde(default)]
+    pub split_runtime: bool,
+}
+
+impl CapabilitiesResponse {
+    pub fn validate_runs_contract(&self) -> Result<()> {
+        for feature in [
+            "run_submission",
+            "run_status",
+            "run_events_sse",
+            "run_stop",
+            "run_approval_response",
+            "approval_events",
+            "session_resources",
+        ] {
+            ensure!(
+                self.features.get(feature).and_then(Value::as_bool) == Some(true),
+                "Hermes gateway is missing required capability `{feature}`"
+            );
+        }
+        ensure!(
+            self.runtime.tool_execution == "server" && !self.runtime.split_runtime,
+            "unsupported Hermes runtime boundary: expected server-side tool execution"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct CreateRunRequest {
-    /// The prompt or message to send (stock Hermes API field).
     pub input: String,
-    /// Optional session ID for thread continuity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Optional working directory for the run.
+    /// Hermes' Runs API does not accept or enforce `cwd`. The bridge puts an
+    /// honest description of the requested workspace in ephemeral system
+    /// instructions instead of serializing a field the server ignores.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    /// Optional model override.
+    pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Prior user/assistant messages for multi-turn continuity.
-    ///
-    /// Stock Hermes accepts this field and gives it precedence over
-    /// `previous_response_id`. Supplying it keeps continuity correct on
-    /// versions whose Runs API correlates `session_id` but does not reload the
-    /// session transcript automatically.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conversation_history: Vec<CreateRunMessage>,
 }
@@ -55,13 +80,39 @@ pub struct CreateRunMessage {
     pub content: String,
 }
 
-/// Response from `POST /v1/runs`.
 #[derive(Debug, Deserialize)]
 pub struct CreateRunResponse {
     #[serde(alias = "runId")]
     pub run_id: String,
     #[serde(default, alias = "sessionId")]
     pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct RunStatusResponse {
+    #[serde(alias = "runId")]
+    pub run_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl RunStatusResponse {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "failed" | "cancelled")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionResponse {
+    session: HermesSession,
+}
+
+#[derive(Debug, Deserialize)]
+struct HermesSession {
+    id: String,
 }
 
 /// A single Hermes SSE frame parsed from `event:` + `data:` lines.
@@ -102,7 +153,6 @@ impl HermesEvent {
     }
 }
 
-/// Hermes API client — talks to the gateway REST + SSE endpoints.
 pub struct HermesApiClient {
     client: Client,
     base_url: String,
@@ -112,7 +162,7 @@ pub struct HermesApiClient {
 impl HermesApiClient {
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("reqwest client should build");
         Self {
@@ -122,105 +172,146 @@ impl HermesApiClient {
         }
     }
 
-    /// Check if the Hermes gateway is reachable and healthy.
-    pub async fn health(&self) -> Result<HealthResponse> {
-        let url = format!("{}/health", self.base_url);
-        let mut req = self.client.get(&url);
-        if let Some(ref key) = self.api_key {
-            req = req.bearer_auth(key);
+    fn authenticated(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.api_key.as_ref() {
+            Some(key) => request.bearer_auth(key),
+            None => request,
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("health probe to {}", url))?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("health check failed: {}", status);
-        }
-        let health: HealthResponse = resp
-            .json()
-            .await
-            .with_context(|| "parsing health response")?;
-        Ok(health)
     }
 
-    /// Start a new run (turn) on the Hermes gateway.
-    pub async fn create_run(&self, req: CreateRunRequest) -> Result<CreateRunResponse> {
-        let url = format!("{}/v1/runs", self.base_url);
-        let mut request = self.client.post(&url);
-        if let Some(ref key) = self.api_key {
-            request = request.bearer_auth(key);
+    async fn require_success(
+        response: reqwest::Response,
+        operation: &str,
+    ) -> Result<reqwest::Response> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
         }
-        let resp = request
-            .json(&req)
-            .send()
-            .await
-            .with_context(|| "POST /v1/runs")?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("create run failed: {}", status);
+        let bytes = response.bytes().await.unwrap_or_default();
+        let bounded = &bytes[..bytes.len().min(8 * 1024)];
+        let detail = serde_json::from_slice::<Value>(bounded)
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/error/message")
+                    .or_else(|| value.get("message"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(bounded).trim().to_string());
+        if detail.is_empty() {
+            anyhow::bail!("{operation} failed with HTTP {status}");
         }
-        let run: CreateRunResponse = resp
-            .json()
-            .await
-            .with_context(|| "parsing create run response")?;
-        Ok(run)
+        anyhow::bail!("{operation} failed with HTTP {status}: {detail}");
     }
 
-    /// Return a streaming `reqwest::Response` for `/v1/runs/{run_id}/events`.
-    /// The caller is responsible for parsing the SSE stream.
+    pub async fn capabilities(&self) -> Result<CapabilitiesResponse> {
+        let response = self
+            .authenticated(
+                self.client
+                    .get(format!("{}/v1/capabilities", self.base_url)),
+            )
+            .send()
+            .await
+            .context("GET /v1/capabilities")?;
+        Self::require_success(response, "capabilities probe")
+            .await?
+            .json()
+            .await
+            .context("parsing capabilities response")
+    }
+
+    pub async fn ensure_runs_contract(&self) -> Result<CapabilitiesResponse> {
+        let capabilities = self.capabilities().await?;
+        capabilities.validate_runs_contract()?;
+        Ok(capabilities)
+    }
+
+    pub async fn create_run(&self, request: CreateRunRequest) -> Result<CreateRunResponse> {
+        let response = self
+            .authenticated(self.client.post(format!("{}/v1/runs", self.base_url)))
+            .json(&request)
+            .send()
+            .await
+            .context("POST /v1/runs")?;
+        Self::require_success(response, "create run")
+            .await?
+            .json()
+            .await
+            .context("parsing create run response")
+    }
+
     pub async fn events_stream(&self, run_id: &str) -> Result<reqwest::Response> {
-        let url = format!("{}/v1/runs/{}/events", self.base_url, run_id);
-        let mut req = self.client.get(&url);
-        if let Some(ref key) = self.api_key {
-            req = req.bearer_auth(key);
-        }
-        let resp = req
+        let response = self
+            .authenticated(
+                self.client
+                    .get(format!("{}/v1/runs/{run_id}/events", self.base_url)),
+            )
             .send()
             .await
-            .with_context(|| format!("GET /v1/runs/{}/events", run_id))?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("events stream request failed: {}", status);
-        }
-        Ok(resp)
+            .with_context(|| format!("GET /v1/runs/{run_id}/events"))?;
+        Self::require_success(response, "events stream request").await
     }
 
-    /// Interrupt a running turn.
-    pub async fn stop_run(&self, run_id: &str) -> Result<()> {
-        let url = format!("{}/v1/runs/{}/stop", self.base_url, run_id);
-        let mut req = self.client.post(&url);
-        if let Some(ref key) = self.api_key {
-            req = req.bearer_auth(key);
-        }
-        let resp = req
+    pub async fn run_status(&self, run_id: &str) -> Result<RunStatusResponse> {
+        let response = self
+            .authenticated(
+                self.client
+                    .get(format!("{}/v1/runs/{run_id}", self.base_url)),
+            )
             .send()
             .await
-            .with_context(|| "POST /v1/runs/{id}/stop")?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("stop run failed: {}", status);
-        }
+            .with_context(|| format!("GET /v1/runs/{run_id}"))?;
+        Self::require_success(response, "get run status")
+            .await?
+            .json()
+            .await
+            .context("parsing run status response")
+    }
+
+    pub async fn stop_run(&self, run_id: &str) -> Result<RunStatusResponse> {
+        let response = self
+            .authenticated(
+                self.client
+                    .post(format!("{}/v1/runs/{run_id}/stop", self.base_url)),
+            )
+            .send()
+            .await
+            .context("POST /v1/runs/{id}/stop")?;
+        Self::require_success(response, "stop run")
+            .await?
+            .json()
+            .await
+            .context("parsing stop response")
+    }
+
+    pub async fn resolve_approval(&self, run_id: &str, choice: &str) -> Result<()> {
+        let response = self
+            .authenticated(
+                self.client
+                    .post(format!("{}/v1/runs/{run_id}/approval", self.base_url)),
+            )
+            .json(&serde_json::json!({ "choice": choice }))
+            .send()
+            .await
+            .context("POST /v1/runs/{id}/approval")?;
+        Self::require_success(response, "resolve approval").await?;
         Ok(())
     }
 
-    /// Resolve a pending tool approval for a running turn.
-    pub async fn approve_run_once(&self, run_id: &str) -> Result<()> {
-        let url = format!("{}/v1/runs/{}/approval", self.base_url, run_id);
-        let mut req = self.client.post(&url);
-        if let Some(ref key) = self.api_key {
-            req = req.bearer_auth(key);
-        }
-        let resp = req
-            .json(&serde_json::json!({ "choice": "once" }))
+    pub async fn create_session(&self, session_id: &str, model: Option<&str>) -> Result<String> {
+        let response = self
+            .authenticated(self.client.post(format!("{}/api/sessions", self.base_url)))
+            .json(&serde_json::json!({ "id": session_id, "model": model }))
             .send()
             .await
-            .with_context(|| "POST /v1/runs/{id}/approval")?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("approve run failed: {}", status);
-        }
-        Ok(())
+            .context("POST /api/sessions")?;
+        let envelope: SessionResponse = Self::require_success(response, "create session")
+            .await?
+            .json()
+            .await
+            .context("parsing create session response")?;
+        Ok(envelope.session.id)
     }
 }
 
@@ -228,104 +319,235 @@ impl HermesApiClient {
 mod tests {
     use super::*;
 
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let count = socket.read(&mut chunk).await.unwrap();
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if bytes.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    async fn write_http_response(
+        socket: &mut tokio::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
     #[test]
-    fn create_run_request_uses_stock_input_field() {
-        let req = CreateRunRequest {
+    fn create_run_request_uses_supported_fields_and_never_claims_cwd() {
+        let request = CreateRunRequest {
             input: "hello".to_string(),
             session_id: Some("thread-1".to_string()),
-            cwd: Some("/tmp".to_string()),
+            instructions: Some("Use /tmp as the intended workspace.".to_string()),
             model: None,
             conversation_history: vec![CreateRunMessage {
                 role: "user".to_string(),
                 content: "remember blue".to_string(),
             }],
         };
-        let value = serde_json::to_value(req).unwrap();
-        assert_eq!(
-            value.get("input"),
-            Some(&Value::String("hello".to_string()))
-        );
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["input"], Value::String("hello".to_string()));
         assert!(value.get("prompt").is_none());
-        assert_eq!(
-            value.get("session_id"),
-            Some(&Value::String("thread-1".to_string()))
-        );
-        assert!(value.get("sessionId").is_none());
-        assert_eq!(
-            value["conversation_history"][0]["content"],
-            Value::String("remember blue".to_string())
+        assert!(value.get("cwd").is_none());
+        assert!(value.get("instructions").is_some());
+        assert_eq!(value["conversation_history"][0]["content"], "remember blue");
+    }
+
+    #[test]
+    fn capabilities_require_authenticated_runs_and_server_tool_boundary() {
+        let capabilities: CapabilitiesResponse = serde_json::from_value(serde_json::json!({
+            "runtime": {"tool_execution": "server", "split_runtime": false},
+            "features": {
+                "run_submission": true,
+                "run_status": true,
+                "run_events_sse": true,
+                "run_stop": true,
+                "run_approval_response": true,
+                "approval_events": true,
+                "session_resources": true,
+                "session_fork": true
+            }
+        }))
+        .unwrap();
+        capabilities.validate_runs_contract().unwrap();
+    }
+
+    #[test]
+    fn terminal_status_is_explicit() {
+        for status in ["completed", "failed", "cancelled"] {
+            assert!(
+                RunStatusResponse {
+                    run_id: "run-1".to_string(),
+                    status: status.to_string(),
+                    output: None,
+                    error: None,
+                }
+                .is_terminal()
+            );
+        }
+        assert!(
+            !RunStatusResponse {
+                run_id: "run-1".to_string(),
+                status: "stopping".to_string(),
+                output: None,
+                error: None,
+            }
+            .is_terminal()
         );
     }
 
     #[tokio::test]
-    async fn fake_hermes_api_server_health_run_events_stop() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn authenticated_contract_covers_sessions_runs_events_approval_and_stop() {
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..7 {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let (status, content_type, body) = if req.starts_with("GET /health ") {
+                let request = read_http_request(&mut socket).await;
+                assert!(request.contains("authorization: Bearer secret-key\r\n"));
+                let (status, content_type, body) = if request.starts_with("GET /v1/capabilities ") {
                     (
                         "200 OK",
                         "application/json",
-                        "{\"status\":\"ok\"}".to_string(),
+                        serde_json::json!({
+                            "runtime": {"tool_execution": "server", "split_runtime": false},
+                            "features": {
+                                "run_submission": true, "run_status": true,
+                                "run_events_sse": true, "run_stop": true,
+                                "run_approval_response": true, "approval_events": true,
+                                "session_resources": true, "session_fork": true
+                            }
+                        })
+                        .to_string(),
                     )
-                } else if req.starts_with("POST /v1/runs ") {
-                    assert!(req.contains("\"input\":\"hello\""));
-                    assert!(!req.contains("\"prompt\""));
+                } else if request.starts_with("POST /api/sessions ") {
+                    assert!(request.contains("\"id\":\"session-1\""));
                     (
-                        "200 OK",
+                        "201 Created",
                         "application/json",
-                        "{\"run_id\":\"run-1\",\"status\":\"running\"}".to_string(),
+                        "{\"session\":{\"id\":\"session-1\"}}".to_string(),
                     )
-                } else if req.starts_with("GET /v1/runs/run-1/events ") {
+                } else if request.starts_with("POST /v1/runs ") {
+                    assert!(request.contains("\"instructions\":\"workspace\""));
+                    (
+                        "202 Accepted",
+                        "application/json",
+                        "{\"run_id\":\"run-1\",\"status\":\"started\"}".to_string(),
+                    )
+                } else if request.starts_with("GET /v1/runs/run-1/events ") {
                     (
                         "200 OK",
                         "text/event-stream",
-                        "event: message.delta\ndata: {\"delta\":\"hi\"}\n\nevent: run.completed\ndata: {\"status\":\"completed\"}\n\n".to_string(),
+                        "data: {\"event\":\"run.completed\",\"output\":\"done\"}\n\n".to_string(),
                     )
-                } else if req.starts_with("POST /v1/runs/run-1/stop ") {
+                } else if request.starts_with("GET /v1/runs/run-1 ") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        "{\"run_id\":\"run-1\",\"status\":\"completed\",\"output\":\"done\"}"
+                            .to_string(),
+                    )
+                } else if request.starts_with("POST /v1/runs/run-1/approval ") {
+                    assert!(request.contains("\"choice\":\"session\""));
                     ("200 OK", "application/json", "{}".to_string())
+                } else if request.starts_with("POST /v1/runs/run-1/stop ") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        "{\"run_id\":\"run-1\",\"status\":\"stopping\"}".to_string(),
+                    )
                 } else {
-                    ("404 Not Found", "text/plain", "not found".to_string())
+                    ("404 Not Found", "application/json", "{}".to_string())
                 };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(resp.as_bytes()).await.unwrap();
+                write_http_response(&mut socket, status, content_type, &body).await;
             }
         });
 
-        let client = HermesApiClient::new(&format!("http://{addr}"), None);
-        assert_eq!(client.health().await.unwrap().status, "ok");
+        let client =
+            HermesApiClient::new(&format!("http://{address}"), Some("secret-key".to_string()));
+        client.ensure_runs_contract().await.unwrap();
+        assert_eq!(
+            client.create_session("session-1", None).await.unwrap(),
+            "session-1"
+        );
         let run = client
             .create_run(CreateRunRequest {
                 input: "hello".to_string(),
                 session_id: Some("session-1".to_string()),
-                cwd: None,
+                instructions: Some("workspace".to_string()),
                 model: None,
                 conversation_history: vec![],
             })
             .await
             .unwrap();
         assert_eq!(run.run_id, "run-1");
-        let body = client
+        let events = client
             .events_stream("run-1")
             .await
             .unwrap()
             .text()
             .await
             .unwrap();
-        let events = crate::sse::parse_sse_frames(&body);
-        assert_eq!(events[0].message_delta().as_deref(), Some("hi"));
-        client.stop_run("run-1").await.unwrap();
+        assert!(crate::sse::parse_sse_frames(&events)[0].is_terminal_success());
+        assert!(client.run_status("run-1").await.unwrap().is_terminal());
+        client.resolve_approval("run-1", "session").await.unwrap();
+        assert_eq!(client.stop_run("run-1").await.unwrap().status, "stopping");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_success_errors_include_the_bounded_server_message() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            write_http_response(
+                &mut socket,
+                "401 Unauthorized",
+                "application/json",
+                "{\"error\":{\"message\":\"invalid API key\"}}",
+            )
+            .await;
+        });
+        let client = HermesApiClient::new(&format!("http://{address}"), Some("wrong".to_string()));
+        let error = client.capabilities().await.unwrap_err().to_string();
+        assert!(error.contains("401 Unauthorized"));
+        assert!(error.contains("invalid API key"));
         server.await.unwrap();
     }
 }

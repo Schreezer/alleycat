@@ -17,7 +17,7 @@ use alleycat_claude_bridge::ClaudeBridge;
 use alleycat_devin_bridge::DevinBridge;
 use alleycat_droid_bridge::DroidBridge;
 use alleycat_grok_bridge::GrokBridge;
-use alleycat_hermes_bridge::{HermesBridge, HermesBridgeConfig};
+use alleycat_hermes_bridge::{HermesBridge, HermesBridgeConfig, HermesMode};
 use alleycat_opencode_bridge::OpencodeBridge;
 use alleycat_pi_bridge::PiBridge;
 use alleycat_shell_bridge::ShellBridge;
@@ -1004,10 +1004,15 @@ impl AgentManager {
 }
 
 async fn hermes_api_available(api_base: &str) -> bool {
-    let url = format!("{}/health", api_base.trim_end_matches('/'));
+    let bridge = HermesBridge::new(HermesBridgeConfig {
+        mode: HermesMode::Api {
+            api_base: api_base.to_string(),
+        },
+        state_dir: None,
+    });
     matches!(
-        tokio::time::timeout(Duration::from_millis(300), reqwest::get(url)).await,
-        Ok(Ok(response)) if response.status().is_success()
+        tokio::time::timeout(Duration::from_secs(2), bridge.authenticated_api_available()).await,
+        Ok(true)
     )
 }
 
