@@ -253,9 +253,12 @@ impl AgentManager {
         bridges.insert(AgentKind::Grok, grok_bridge);
         bridges.insert(AgentKind::Shell, shell_bridge);
 
-        let hermes_state_dir = codex_home
-            .as_ref()
-            .map(|p| p.join("hermes-bridge").to_string_lossy().to_string());
+        let hermes_state_dir = hermes_state_dir(codex_home.as_deref(), &daemon_env);
+        if let Some(ref dir) = hermes_state_dir {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .with_context(|| format!("creating {dir}"))?;
+        }
 
         let session_cfg = &snapshot.session;
         let registry_config = SessionRegistryConfig {
@@ -1421,6 +1424,13 @@ fn env_path(env: &LaunchEnvironment, key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn hermes_state_dir(codex_home: Option<&Path>, env: &LaunchEnvironment) -> Option<String> {
+    codex_home
+        .map(Path::to_path_buf)
+        .or_else(|| env_path(env, "HOME").map(|home| home.join(".codex")))
+        .map(|root| root.join("hermes-bridge").to_string_lossy().to_string())
+}
+
 fn pi_program_aliases() -> [(OsString, Vec<OsString>); 2] {
     [
         (
@@ -1559,6 +1569,36 @@ fn has_amp_auth(api_key_env: &str, env: &LaunchEnvironment) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hermes_state_defaults_to_codex_home_under_user_home() {
+        let mut home = crate::test_support::TempHome::new();
+        let home_path = home.path().to_path_buf();
+        home.override_env(&[("HOME", home_path.to_str().unwrap()), ("CODEX_HOME", "")]);
+        let env = LaunchEnvironment::current();
+
+        assert_eq!(
+            hermes_state_dir(None, &env),
+            Some(
+                home_path
+                    .join(".codex/hermes-bridge")
+                    .to_string_lossy()
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn hermes_state_honors_explicit_codex_home() {
+        let home = crate::test_support::TempHome::new();
+        let explicit = home.path().join("custom-codex");
+        let env = LaunchEnvironment::current();
+
+        assert_eq!(
+            hermes_state_dir(Some(&explicit), &env),
+            Some(explicit.join("hermes-bridge").to_string_lossy().to_string())
+        );
+    }
 
     #[test]
     fn factory_auth_accepts_v2_store() {
