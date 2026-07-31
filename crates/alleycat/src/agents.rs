@@ -123,6 +123,9 @@ pub struct AgentManager {
     /// Resolved without filesystem I/O at daemon startup. Path or permission
     /// failures are surfaced only if Hermes is actually requested.
     hermes_state_dir: Result<String, String>,
+    /// Previous releases stored Hermes bindings under CODEX_HOME. Keep the
+    /// source path only for a lazy, one-time migration when Hermes is used.
+    legacy_hermes_state_dir: Option<String>,
     /// Opencode is built lazily because constructing it spawns the opencode
     /// child + opens an SSE subscription; we don't want to pay that cost on
     /// daemon startup if no client ever asks for opencode.
@@ -256,6 +259,7 @@ impl AgentManager {
         bridges.insert(AgentKind::Shell, shell_bridge);
 
         let hermes_state_dir = hermes_state_dir();
+        let legacy_hermes_state_dir = legacy_hermes_state_dir(codex_home.as_deref(), &daemon_env);
 
         let session_cfg = &snapshot.session;
         let registry_config = SessionRegistryConfig {
@@ -291,6 +295,7 @@ impl AgentManager {
             bridges,
             hermes_bridge: Arc::new(OnceCell::new()),
             hermes_state_dir,
+            legacy_hermes_state_dir,
             opencode_bridge: Arc::new(OnceCell::new()),
             codex_child: Arc::new(Mutex::new(None)),
             codex_mode: codex_detection.mode,
@@ -1010,11 +1015,17 @@ impl AgentManager {
 
     async fn hermes_bridge_arc(&self) -> anyhow::Result<Arc<HermesBridge>> {
         let state_dir = self.hermes_state_dir.clone();
+        let legacy_state_dir = self.legacy_hermes_state_dir.clone();
         self.hermes_bridge
             .get_or_try_init(|| async {
                 let state_dir = state_dir.map_err(|error| {
                     anyhow!("determining application-specific Hermes state directory: {error}")
                 })?;
+                migrate_legacy_hermes_state(
+                    legacy_state_dir.as_deref().map(Path::new),
+                    Path::new(&state_dir),
+                )
+                .context("migrating legacy Hermes state")?;
                 let cfg = self.config.load();
                 build_hermes_bridge(HermesBridgeConfig {
                     mode: HermesMode::Auto {
@@ -1432,6 +1443,89 @@ fn hermes_state_dir_from_root(root: Result<PathBuf, String>) -> Result<String, S
     root.map(|root| root.join("hermes-bridge").to_string_lossy().to_string())
 }
 
+fn legacy_hermes_state_dir(codex_home: Option<&Path>, env: &LaunchEnvironment) -> Option<String> {
+    codex_home
+        .map(Path::to_path_buf)
+        .or_else(|| env_path(env, "HOME").map(|home| home.join(".codex")))
+        .map(|root| root.join("hermes-bridge").to_string_lossy().to_string())
+}
+
+fn migrate_legacy_hermes_state(legacy: Option<&Path>, destination: &Path) -> anyhow::Result<()> {
+    let Some(legacy) = legacy else {
+        return Ok(());
+    };
+    if legacy == destination || !legacy.is_dir() {
+        return Ok(());
+    }
+
+    // Repair the legacy location first. If a newer destination already has
+    // data, both stores may remain on disk, but neither is left world-readable.
+    secure_hermes_state_tree(legacy)?;
+
+    if destination.exists() {
+        let mut entries = std::fs::read_dir(destination)
+            .with_context(|| format!("reading Hermes state directory {}", destination.display()))?;
+        if entries.next().transpose()?.is_some() {
+            warn!(
+                legacy = %legacy.display(),
+                destination = %destination.display(),
+                "not replacing non-empty Hermes state with legacy data"
+            );
+            return Ok(());
+        }
+        std::fs::remove_dir(destination).with_context(|| {
+            format!(
+                "removing empty Hermes state directory {}",
+                destination.display()
+            )
+        })?;
+    }
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "creating Hermes state parent directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::rename(legacy, destination).with_context(|| {
+        format!(
+            "moving legacy Hermes state from {} to {}",
+            legacy.display(),
+            destination.display()
+        )
+    })?;
+    secure_hermes_state_tree(destination)?;
+    info!(
+        legacy = %legacy.display(),
+        destination = %destination.display(),
+        "migrated legacy Hermes state"
+    );
+    Ok(())
+}
+
+fn secure_hermes_state_tree(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("securing Hermes state directory {}", path.display()))?;
+        for entry in std::fs::read_dir(path)
+            .with_context(|| format!("reading Hermes state directory {}", path.display()))?
+        {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("securing Hermes state file {}", entry.path().display())
+                    })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pi_program_aliases() -> [(OsString, Vec<OsString>); 2] {
     [
         (
@@ -1606,6 +1700,92 @@ mod tests {
         assert!(!candidate.exists());
         assert!(std::fs::create_dir_all(&candidate).is_err());
         assert!(blocker.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hermes_state_migrates_atomically_and_repairs_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join(".codex/hermes-bridge");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(legacy.join("threads.json"), b"threads").unwrap();
+        std::fs::write(legacy.join("turns.json"), b"turns").unwrap();
+        std::fs::set_permissions(
+            legacy.join("threads.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let destination = root.path().join("app-state/hermes-bridge");
+        std::fs::create_dir_all(&destination).unwrap();
+
+        migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
+
+        assert!(!legacy.exists());
+        assert_eq!(
+            std::fs::read(destination.join("threads.json")).unwrap(),
+            b"threads"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("turns.json")).unwrap(),
+            b"turns"
+        );
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(destination.join("threads.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hermes_state_never_replaces_a_nonempty_destination() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join(".codex/hermes-bridge");
+        let destination = root.path().join("app-state/hermes-bridge");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(legacy.join("threads.json"), b"legacy").unwrap();
+        std::fs::set_permissions(
+            legacy.join("threads.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::write(destination.join("threads.json"), b"current").unwrap();
+
+        migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
+
+        assert_eq!(
+            std::fs::read(destination.join("threads.json")).unwrap(),
+            b"current"
+        );
+        assert_eq!(
+            std::fs::read(legacy.join("threads.json")).unwrap(),
+            b"legacy"
+        );
+        assert_eq!(
+            std::fs::metadata(legacy.join("threads.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]

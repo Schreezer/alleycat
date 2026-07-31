@@ -171,12 +171,14 @@ fn resolve_gateway_model(
 ) -> Result<String, JsonRpcError> {
     validate_hermes_model_catalog(models)?;
     let requested = requested.map(str::trim).filter(|model| !model.is_empty());
-    if requested.is_none() || requested == Some(LEGACY_HERMES_MODEL_ALIAS) {
+    let Some(requested) = requested else {
         return Ok(models[0].id.clone());
-    }
-    let requested = requested.expect("checked above");
+    };
     if let Some(model) = models.iter().find(|model| model.id == requested) {
         return Ok(model.id.clone());
+    }
+    if requested == LEGACY_HERMES_MODEL_ALIAS {
+        return Ok(models[0].id.clone());
     }
     let mut root_matches = models
         .iter()
@@ -1058,6 +1060,21 @@ mod tests {
         assert_eq!(
             resolve_gateway_model(&models, Some("exact")).unwrap(),
             "exact"
+        );
+
+        let advertised_legacy_name = vec![
+            HermesModel {
+                id: "learnfoldflawless".to_string(),
+                root: Some("primary-provider-model".to_string()),
+            },
+            HermesModel {
+                id: "hermes-agent".to_string(),
+                root: Some("routed-provider-model".to_string()),
+            },
+        ];
+        assert_eq!(
+            resolve_gateway_model(&advertised_legacy_name, Some("hermes-agent")).unwrap(),
+            "hermes-agent"
         );
     }
 
