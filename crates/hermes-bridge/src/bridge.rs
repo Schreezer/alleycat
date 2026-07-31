@@ -99,15 +99,7 @@ fn to_value<T: serde::Serialize>(value: T) -> Result<Value, JsonRpcError> {
 }
 
 fn codex_model_list(hermes_models: Vec<HermesModel>) -> Result<ModelListResponse, JsonRpcError> {
-    if hermes_models.is_empty() {
-        return Err(rpc_error(-32603, "Hermes returned an empty model catalog"));
-    }
-    if hermes_models.iter().any(|model| model.id.trim().is_empty()) {
-        return Err(rpc_error(
-            -32603,
-            "Hermes returned a model without an identifier",
-        ));
-    }
+    validate_hermes_model_catalog(&hermes_models)?;
     Ok(ModelListResponse {
         data: hermes_models
             .into_iter()
@@ -147,6 +139,45 @@ fn codex_model_list(hermes_models: Vec<HermesModel>) -> Result<ModelListResponse
             .collect(),
         next_cursor: None,
     })
+}
+
+const LEGACY_HERMES_MODEL_ALIAS: &str = "hermes-agent";
+
+fn validate_hermes_model_catalog(models: &[HermesModel]) -> Result<(), JsonRpcError> {
+    if models.is_empty() {
+        return Err(rpc_error(-32603, "Hermes returned an empty model catalog"));
+    }
+    if models.iter().any(|model| model.id.trim().is_empty()) {
+        return Err(rpc_error(
+            -32603,
+            "Hermes returned a model without an identifier",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_gateway_model(
+    models: &[HermesModel],
+    requested: Option<&str>,
+) -> Result<String, JsonRpcError> {
+    validate_hermes_model_catalog(models)?;
+    let requested = requested.map(str::trim).filter(|model| !model.is_empty());
+    if requested.is_none() || requested == Some(LEGACY_HERMES_MODEL_ALIAS) {
+        return Ok(models[0].id.clone());
+    }
+    let requested = requested.expect("checked above");
+    models
+        .iter()
+        .find(|model| {
+            model.id == requested || model.root.as_deref().is_some_and(|root| root == requested)
+        })
+        .map(|model| model.id.clone())
+        .ok_or_else(|| {
+            rpc_error(
+                -32602,
+                format!("Hermes model `{requested}` is not present in the gateway model catalog"),
+            )
+        })
 }
 
 fn default_cwd() -> String {
@@ -963,6 +994,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gateway_model_resolution_migrates_legacy_and_missing_selections() {
+        let models = vec![
+            HermesModel {
+                id: "learnfoldflawless".to_string(),
+                root: Some("learnfoldflawless".to_string()),
+            },
+            HermesModel {
+                id: "fast".to_string(),
+                root: Some("gpt-5.6-luna".to_string()),
+            },
+        ];
+
+        assert_eq!(
+            resolve_gateway_model(&models, None).unwrap(),
+            "learnfoldflawless"
+        );
+        assert_eq!(
+            resolve_gateway_model(&models, Some("hermes-agent")).unwrap(),
+            "learnfoldflawless"
+        );
+        assert_eq!(
+            resolve_gateway_model(&models, Some("fast")).unwrap(),
+            "fast"
+        );
+        assert_eq!(
+            resolve_gateway_model(&models, Some("gpt-5.6-luna")).unwrap(),
+            "fast"
+        );
+        assert!(resolve_gateway_model(&models, Some("missing")).is_err());
+    }
+
     async fn serve_status_once(status: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1431,6 +1494,14 @@ mod tests {
 }
 
 impl HermesBridge {
+    async fn resolve_api_model(&self, requested: Option<&str>) -> Result<String, JsonRpcError> {
+        let models =
+            self.api_client.models().await.map_err(|error| {
+                rpc_error(-32603, format!("read Hermes model catalog: {error}"))
+            })?;
+        resolve_gateway_model(&models.data, requested)
+    }
+
     async fn handle_thread_start(&self, ctx: &Conn, params: Value) -> Result<Value, JsonRpcError> {
         let p: ThreadStartParams = serde_json::from_value(params)
             .map_err(|e| rpc_error(-32602, format!("Invalid params: {e}")))?;
@@ -1441,11 +1512,17 @@ impl HermesBridge {
         let thread_id = canonical_thread_id();
         let session_id = format!("ses_{}", random_hex(12));
         let cwd = p.cwd.clone().unwrap_or_else(default_cwd);
-        if !matches!(&self.config.mode, crate::config::HermesMode::Cli { .. }) {
+        let effective_model = if matches!(&self.config.mode, crate::config::HermesMode::Cli { .. })
+        {
+            p.model.clone()
+        } else {
             self.require_api_contract().await?;
+            Some(self.resolve_api_model(p.model.as_deref()).await?)
+        };
+        if !matches!(&self.config.mode, crate::config::HermesMode::Cli { .. }) {
             let created_session_id = self
                 .api_client
-                .create_session(&session_id, p.model.as_deref())
+                .create_session(&session_id, effective_model.as_deref())
                 .await
                 .map_err(|error| {
                     rpc_error(-32603, format!("create Hermes session failed: {error}"))
@@ -1462,7 +1539,7 @@ impl HermesBridge {
         let binding = HermesBinding {
             thread_id: thread_id.clone(),
             hermes_session_id: session_id,
-            model: p.model.clone(),
+            model: effective_model.clone(),
             developer_instructions: bounded_developer_instructions(
                 p.developer_instructions.clone(),
             )?,
@@ -1486,7 +1563,7 @@ impl HermesBridge {
                 thread: thread.clone(),
             },
         );
-        let base = Self::start_like_response(thread, p.model.clone());
+        let base = Self::start_like_response(thread, effective_model);
         to_value(ThreadStartResponse {
             thread: base.thread,
             model: base.model,
@@ -1519,9 +1596,14 @@ impl HermesBridge {
         if let Some(cwd) = p.cwd.clone() {
             binding.cwd = Some(cwd);
         }
-        if let Some(model) = p.model.clone() {
-            binding.model = Some(model);
-        }
+        binding.model = if matches!(&self.config.mode, crate::config::HermesMode::Cli { .. }) {
+            p.model.clone().or(binding.model)
+        } else {
+            Some(
+                self.resolve_api_model(p.model.as_deref().or(binding.model.as_deref()))
+                    .await?,
+            )
+        };
         if let Some(instructions) = p.developer_instructions.clone() {
             binding.developer_instructions = bounded_developer_instructions(Some(instructions))?;
         }
@@ -1545,7 +1627,7 @@ impl HermesBridge {
                 thread: thread.clone(),
             },
         );
-        let mut response = Self::start_like_response(thread, p.model.or(binding.model));
+        let mut response = Self::start_like_response(thread, binding.model);
         response.approval_policy = binding.approval_policy.unwrap_or(AskForApproval::Never);
         response.approvals_reviewer = binding
             .approvals_reviewer
@@ -1569,20 +1651,26 @@ impl HermesBridge {
         let now = epoch_ms();
         let thread_id = canonical_thread_id();
         let requested_session_id = format!("ses_{}", random_hex(12));
+        let effective_model = if matches!(&self.config.mode, crate::config::HermesMode::Cli { .. })
+        {
+            p.model.clone().or(parent.model.clone())
+        } else {
+            self.require_api_contract().await?;
+            Some(
+                self.resolve_api_model(p.model.as_deref().or(parent.model.as_deref()))
+                    .await?,
+            )
+        };
         let hermes_session_id =
             if matches!(&self.config.mode, crate::config::HermesMode::Cli { .. }) {
                 requested_session_id
             } else {
-                self.require_api_contract().await?;
                 self.api_client
                     // Hermes' native fork marks the parent as branched and can
                     // redirect later parent resumes. A Codex fork must leave
                     // its parent usable, so create a separate native session
                     // and seed it from the cloned bridge history instead.
-                    .create_session(
-                        &requested_session_id,
-                        p.model.as_deref().or(parent.model.as_deref()),
-                    )
+                    .create_session(&requested_session_id, effective_model.as_deref())
                     .await
                     .map_err(|error| {
                         rpc_error(
@@ -1594,7 +1682,7 @@ impl HermesBridge {
         let binding = HermesBinding {
             thread_id: thread_id.clone(),
             hermes_session_id,
-            model: p.model.clone().or(parent.model.clone()),
+            model: effective_model,
             developer_instructions: match p.developer_instructions.clone() {
                 Some(instructions) => bounded_developer_instructions(Some(instructions))?,
                 None => parent.developer_instructions.clone(),
@@ -1814,7 +1902,7 @@ impl HermesBridge {
 
 impl HermesBridge {
     async fn handle_turn_start(&self, ctx: &Conn, params: Value) -> Result<Value, JsonRpcError> {
-        let p: TurnStartParams = serde_json::from_value(params)
+        let mut p: TurnStartParams = serde_json::from_value(params)
             .map_err(|e| rpc_error(-32602, format!("Invalid params: {e}")))?;
         require_supported_turn_sandbox(p.sandbox_policy.as_ref())?;
         require_supported_approval_policy(p.approval_policy.as_ref())?;
@@ -1828,6 +1916,10 @@ impl HermesBridge {
         if !matches!(&self.config.mode, crate::config::HermesMode::Cli { .. }) {
             self.require_api_contract().await?;
             self.reconcile_durable_active_turn(ctx, &thread_id).await?;
+            p.model = Some(
+                self.resolve_api_model(p.model.as_deref().or(binding.model.as_deref()))
+                    .await?,
+            );
         }
         if let Some(call_id) = mobile_tool_result_call_id(&text)
             && let Some(turn) = self.turn_for_mobile_result_call_id(&thread_id, &call_id)
