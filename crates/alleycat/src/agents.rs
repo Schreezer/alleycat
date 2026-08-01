@@ -1,9 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use alleycat_acp_bridge::AcpBridge;
 use alleycat_amp_bridge::AmpBridge;
@@ -1450,52 +1455,175 @@ fn legacy_hermes_state_dir(codex_home: Option<&Path>, env: &LaunchEnvironment) -
         .map(|root| root.join("hermes-bridge").to_string_lossy().to_string())
 }
 
+const HERMES_STATE_FILES: [&str; 2] = ["threads.json", "turns.json"];
+static HERMES_MIGRATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HermesStatePresence {
+    Absent,
+    ThreadsOnly,
+    Complete,
+}
+
 fn migrate_legacy_hermes_state(legacy: Option<&Path>, destination: &Path) -> anyhow::Result<()> {
+    migrate_legacy_hermes_state_with_hooks(legacy, destination, |_| Ok(()), |_| Ok(()))
+}
+
+fn migrate_legacy_hermes_state_with_hooks(
+    legacy: Option<&Path>,
+    destination: &Path,
+    mut after_threads_copy: impl FnMut(&Path) -> anyhow::Result<()>,
+    mut before_cleanup: impl FnMut(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let Some(legacy) = legacy else {
         return Ok(());
     };
-    if legacy == destination || !legacy.is_dir() {
+    if legacy == destination {
         return Ok(());
     }
 
-    // Repair the legacy location first. If a newer destination already has
-    // data, both stores may remain on disk, but neither is left world-readable.
-    secure_hermes_state_tree(legacy)?;
+    let Some(legacy_presence) = inspect_hermes_state_dir(legacy, "legacy")? else {
+        return Ok(());
+    };
+    if legacy_presence == HermesStatePresence::Absent {
+        secure_incidental_legacy_directory(legacy)?;
+        return Ok(());
+    }
+    secure_canonical_hermes_state(legacy)?;
+    // Parse before any staging or destination mutation. Corrupt/torn source
+    // state stays at its known legacy path and never becomes authoritative.
+    let source_snapshot = canonical_hermes_state_values(legacy)?;
 
-    if destination.exists() {
-        let mut entries = std::fs::read_dir(destination)
-            .with_context(|| format!("reading Hermes state directory {}", destination.display()))?;
-        if entries.next().transpose()?.is_some() {
-            warn!(
-                legacy = %legacy.display(),
-                destination = %destination.display(),
-                "not replacing non-empty Hermes state with legacy data"
-            );
+    let destination_presence = inspect_hermes_state_dir(destination, "destination")?;
+    if matches!(
+        destination_presence,
+        Some(HermesStatePresence::ThreadsOnly | HermesStatePresence::Complete)
+    ) {
+        secure_canonical_hermes_state(destination)?;
+        if canonical_hermes_states_equal(legacy, destination)? {
+            materialize_empty_turn_log_if_needed(destination)?;
+            before_cleanup(legacy)?;
+            remove_migrated_legacy_state(legacy, destination)?;
             return Ok(());
         }
-        std::fs::remove_dir(destination).with_context(|| {
-            format!(
-                "removing empty Hermes state directory {}",
-                destination.display()
-            )
-        })?;
-    }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "creating Hermes state parent directory {}",
-                parent.display()
-            )
-        })?;
-    }
-    std::fs::rename(legacy, destination).with_context(|| {
-        format!(
-            "moving legacy Hermes state from {} to {}",
+        return Err(anyhow!(
+            "both legacy ({}) and application-specific ({}) Hermes state contain complete but different journals; refusing to hide either session store",
             legacy.display(),
+            destination.display()
+        ));
+    }
+
+    let parent = destination.parent().ok_or_else(|| {
+        anyhow!(
+            "Hermes state destination has no parent: {}",
             destination.display()
         )
     })?;
-    secure_hermes_state_tree(destination)?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(_) => ensure_regular_directory(parent, "Hermes state parent")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "creating Hermes state parent directory {}",
+                    parent.display()
+                )
+            })?;
+            ensure_regular_directory(parent, "Hermes state parent")?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    secure_directory(parent)?;
+
+    let sequence = HERMES_MIGRATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stem = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("hermes-bridge");
+    let temporary = parent.join(format!(
+        ".{stem}.migration.{}.{}",
+        std::process::id(),
+        sequence
+    ));
+    let quarantine = parent.join(format!(
+        ".{stem}.pre-migration.{}.{}",
+        std::process::id(),
+        sequence
+    ));
+    if path_entry_exists(&temporary)? || path_entry_exists(&quarantine)? {
+        return Err(anyhow!(
+            "Hermes migration staging path already exists under {}",
+            parent.display()
+        ));
+    }
+
+    let mut quarantined_destination = false;
+    let result = (|| -> anyhow::Result<()> {
+        create_private_directory(&temporary)?;
+        copy_regular_file(
+            &legacy.join("threads.json"),
+            &temporary.join("threads.json"),
+        )?;
+        after_threads_copy(legacy)?;
+        if legacy_presence == HermesStatePresence::Complete {
+            copy_regular_file(&legacy.join("turns.json"), &temporary.join("turns.json"))?;
+        } else {
+            write_private_file(
+                &temporary.join("turns.json"),
+                &serde_json::to_vec_pretty(&empty_turn_log_value())?,
+            )?;
+        }
+        sync_directory(&temporary)?;
+        let staged_snapshot = canonical_hermes_state_values(&temporary)?;
+        if staged_snapshot != source_snapshot {
+            return Err(anyhow!(
+                "legacy Hermes state changed while it was being copied; refusing to commit a mixed snapshot"
+            ));
+        }
+
+        // An existing destination with no canonical journals contains only
+        // incidental or stale temp files. Preserve it as a visible quarantine
+        // rather than letting it suppress valid legacy sessions.
+        if destination_presence == Some(HermesStatePresence::Absent) {
+            std::fs::rename(destination, &quarantine).with_context(|| {
+                format!(
+                    "quarantining incidental Hermes state from {} to {}",
+                    destination.display(),
+                    quarantine.display()
+                )
+            })?;
+            quarantined_destination = true;
+        }
+
+        // The staging directory is always created beneath `parent`, so this
+        // commit rename cannot cross filesystems even when CODEX_HOME does.
+        std::fs::rename(&temporary, destination).with_context(|| {
+            format!(
+                "committing migrated Hermes state from {} to {}",
+                temporary.display(),
+                destination.display()
+            )
+        })?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&temporary);
+        if quarantined_destination && !path_entry_exists(destination).unwrap_or(true) {
+            let _ = std::fs::rename(&quarantine, destination);
+        }
+        return Err(error);
+    }
+
+    secure_canonical_hermes_state(destination)?;
+    before_cleanup(legacy)?;
+    remove_migrated_legacy_state(legacy, destination)?;
+    if quarantined_destination {
+        warn!(
+            quarantine = %quarantine.display(),
+            "preserved incidental pre-migration Hermes state for manual inspection"
+        );
+    }
     info!(
         legacy = %legacy.display(),
         destination = %destination.display(),
@@ -1504,25 +1632,383 @@ fn migrate_legacy_hermes_state(legacy: Option<&Path>, destination: &Path) -> any
     Ok(())
 }
 
-fn secure_hermes_state_tree(path: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+fn inspect_hermes_state_dir(
+    path: &Path,
+    label: &str,
+) -> anyhow::Result<Option<HermesStatePresence>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(anyhow!(
+            "{label} Hermes state path must be a real directory, not a symlink or other file: {}",
+            path.display()
+        ));
+    }
 
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("securing Hermes state directory {}", path.display()))?;
-        for entry in std::fs::read_dir(path)
-            .with_context(|| format!("reading Hermes state directory {}", path.display()))?
-        {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))
-                    .with_context(|| {
-                        format!("securing Hermes state file {}", entry.path().display())
-                    })?;
+    let mut threads_present = false;
+    let mut turns_present = false;
+    for file_name in HERMES_STATE_FILES {
+        let file_path = path.join(file_name);
+        match std::fs::symlink_metadata(&file_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(anyhow!(
+                    "{label} Hermes state file must be a regular non-symlink file: {}",
+                    file_path.display()
+                ));
             }
+            Ok(_) if file_name == "threads.json" => threads_present = true,
+            Ok(_) => turns_present = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
+    match (threads_present, turns_present) {
+        (false, false) => Ok(Some(HermesStatePresence::Absent)),
+        (true, false) => Ok(Some(HermesStatePresence::ThreadsOnly)),
+        (true, true) => Ok(Some(HermesStatePresence::Complete)),
+        (false, true) => Err(anyhow!(
+            "{label} Hermes state at {} contains turns.json without threads.json",
+            path.display()
+        )),
+    }
+}
+
+fn ensure_regular_directory(path: &Path, label: &str) -> anyhow::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("reading {label} metadata for {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(anyhow!(
+            "{label} must be a regular directory: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn create_private_directory(path: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir(path)
+        .with_context(|| format!("creating private migration directory {}", path.display()))?;
+    secure_directory(path)?;
+    Ok(())
+}
+
+fn secure_directory(path: &Path) -> anyhow::Result<()> {
+    ensure_regular_directory(path, "Hermes state directory")?;
+    #[cfg(unix)]
+    {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        let directory = options
+            .open(path)
+            .with_context(|| format!("opening Hermes state directory {}", path.display()))?;
+        if !directory.metadata()?.is_dir() {
+            return Err(anyhow!(
+                "Hermes state directory changed while securing it: {}",
+                path.display()
+            ));
+        }
+        directory
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("securing Hermes state directory {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn open_regular_file(path: &Path) -> anyhow::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options
+        .open(path)
+        .with_context(|| format!("opening regular Hermes state file {}", path.display()))?;
+    if !file.metadata()?.is_file() {
+        return Err(anyhow!(
+            "Hermes state file changed during migration: {}",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+fn copy_regular_file(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    let mut source_file = open_regular_file(source)?;
+    let mut destination_file = create_private_output_file(destination)?;
+    std::io::copy(&mut source_file, &mut destination_file)?;
+    destination_file.sync_all()?;
+    Ok(())
+}
+
+fn write_private_file(destination: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut destination_file = create_private_output_file(destination)?;
+    std::io::Write::write_all(&mut destination_file, bytes)?;
+    destination_file.sync_all()?;
+    Ok(())
+}
+
+fn create_private_output_file(path: &Path) -> anyhow::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options
+        .open(path)
+        .with_context(|| format!("creating migrated state file {}", path.display()))?;
+    #[cfg(unix)]
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+fn canonical_hermes_states_equal(left: &Path, right: &Path) -> anyhow::Result<bool> {
+    Ok(canonical_hermes_state_values(left)? == canonical_hermes_state_values(right)?)
+}
+
+fn canonical_hermes_state_values(
+    path: &Path,
+) -> anyhow::Result<(serde_json::Value, serde_json::Value)> {
+    let presence = inspect_hermes_state_dir(path, "Hermes state comparison")?.ok_or_else(|| {
+        anyhow!(
+            "Hermes state disappeared during comparison: {}",
+            path.display()
+        )
+    })?;
+    if presence == HermesStatePresence::Absent {
+        return Err(anyhow!(
+            "Hermes state has no thread index during comparison: {}",
+            path.display()
+        ));
+    }
+    let threads = read_json_value(&path.join("threads.json"))?;
+    let turns = if presence == HermesStatePresence::Complete {
+        read_json_value(&path.join("turns.json"))?
+    } else {
+        empty_turn_log_value()
+    };
+    Ok((threads, turns))
+}
+
+fn read_json_value(path: &Path) -> anyhow::Result<serde_json::Value> {
+    let file = open_regular_file(path)?;
+    serde_json::from_reader(file)
+        .with_context(|| format!("parsing Hermes state JSON from {}", path.display()))
+}
+
+fn empty_turn_log_value() -> serde_json::Value {
+    serde_json::json!({
+        "threads": {},
+        "activeRuns": {},
+        "submissionIntents": {}
+    })
+}
+
+fn materialize_empty_turn_log_if_needed(path: &Path) -> anyhow::Result<()> {
+    if inspect_hermes_state_dir(path, "Hermes destination normalization")?
+        == Some(HermesStatePresence::ThreadsOnly)
+    {
+        write_private_file(
+            &path.join("turns.json"),
+            &serde_json::to_vec_pretty(&empty_turn_log_value())?,
+        )?;
+        sync_directory(path)?;
+    }
+    Ok(())
+}
+
+fn secure_canonical_hermes_state(path: &Path) -> anyhow::Result<()> {
+    let presence = inspect_hermes_state_dir(path, "Hermes state security")?.ok_or_else(|| {
+        anyhow!(
+            "Hermes state disappeared while securing: {}",
+            path.display()
+        )
+    })?;
+    if presence == HermesStatePresence::Absent {
+        return Err(anyhow!(
+            "Hermes state has no thread index while securing: {}",
+            path.display()
+        ));
+    }
+    secure_directory(path)?;
+    #[cfg(unix)]
+    {
+        let file_names: &[&str] = if presence == HermesStatePresence::Complete {
+            &HERMES_STATE_FILES
+        } else {
+            &["threads.json"]
+        };
+        for file_name in file_names {
+            let file_path = path.join(file_name);
+            let file = open_regular_file(&file_path)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("securing Hermes state file {}", file_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn secure_incidental_legacy_directory(path: &Path) -> anyhow::Result<()> {
+    secure_directory(path)?;
+    #[cfg(unix)]
+    for entry in std::fs::read_dir(path)
+        .with_context(|| format!("reading incidental legacy state under {}", path.display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let file = open_regular_file(&entry.path())?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_migrated_legacy_state(path: &Path, destination: &Path) -> anyhow::Result<()> {
+    let source_presence = inspect_hermes_state_dir(path, "legacy cleanup")?;
+    if !matches!(
+        source_presence,
+        Some(HermesStatePresence::ThreadsOnly | HermesStatePresence::Complete)
+    ) {
+        return Err(anyhow!(
+            "legacy Hermes state disappeared before cleanup: {}",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("legacy Hermes state path has no parent: {}", path.display()))?;
+    let sequence = HERMES_MIGRATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("hermes-bridge");
+    let quarantine = parent.join(format!(
+        ".{stem}.migrated.{}.{}",
+        std::process::id(),
+        sequence
+    ));
+    std::fs::rename(path, &quarantine).with_context(|| {
+        format!(
+            "atomically detaching migrated legacy state from {} to {}",
+            path.display(),
+            quarantine.display()
+        )
+    })?;
+    let detached_verification = (|| -> anyhow::Result<bool> {
+        sync_directory(parent)?;
+        if path_entry_exists(path)? {
+            return Ok(false);
+        }
+        canonical_hermes_states_equal(&quarantine, destination)
+    })();
+    match detached_verification {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(recover_detached_legacy_state(
+                path,
+                &quarantine,
+                parent,
+                anyhow!("legacy state changed or its original path reappeared"),
+            ));
+        }
+        Err(error) => {
+            return Err(recover_detached_legacy_state(
+                path,
+                &quarantine,
+                parent,
+                error,
+            ));
+        }
+    }
+
+    let mut cleanup_complete = true;
+    let file_names: &[&str] = if source_presence == Some(HermesStatePresence::Complete) {
+        &HERMES_STATE_FILES
+    } else {
+        &["threads.json"]
+    };
+    for file_name in file_names {
+        let file_path = quarantine.join(file_name);
+        if let Err(error) = std::fs::remove_file(&file_path) {
+            cleanup_complete = false;
+            warn!(
+                path = %file_path.display(),
+                %error,
+                "migrated legacy state remains quarantined after cleanup failure"
+            );
+        }
+    }
+    if cleanup_complete
+        && std::fs::read_dir(&quarantine)?
+            .next()
+            .transpose()?
+            .is_none()
+    {
+        std::fs::remove_dir(&quarantine).with_context(|| {
+            format!(
+                "removing empty migrated state quarantine {}",
+                quarantine.display()
+            )
+        })?;
+    } else {
+        warn!(
+            quarantine = %quarantine.display(),
+            "legacy Hermes directory retained in quarantine because it contains incidental files"
+        );
+    }
+    sync_directory(parent)?;
+    Ok(())
+}
+
+fn recover_detached_legacy_state(
+    original: &Path,
+    quarantine: &Path,
+    parent: &Path,
+    reason: anyhow::Error,
+) -> anyhow::Error {
+    let mut recovery_note = String::new();
+    let preserved_at = match path_entry_exists(original) {
+        Ok(false) => match std::fs::rename(quarantine, original) {
+            Ok(()) => {
+                if let Err(error) = sync_directory(parent) {
+                    recovery_note =
+                        format!("; restoring the path succeeded but fsync failed: {error}");
+                }
+                original
+            }
+            Err(error) => {
+                recovery_note = format!("; restoring the original path failed: {error}");
+                quarantine
+            }
+        },
+        Ok(true) => {
+            recovery_note = "; the original path was recreated concurrently".to_string();
+            quarantine
+        }
+        Err(error) => {
+            recovery_note = format!("; checking the original path failed: {error}");
+            quarantine
+        }
+    };
+    anyhow!(
+        "legacy Hermes state could not be verified after atomic detach ({reason:#}) and was preserved at {}{recovery_note}",
+        preserved_at.display()
+    )
+}
+
+fn path_entry_exists(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn sync_directory(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
     Ok(())
 }
 
@@ -1665,6 +2151,51 @@ fn has_amp_auth(api_key_env: &str, env: &LaunchEnvironment) -> bool {
 mod tests {
     use super::*;
 
+    fn write_complete_hermes_state(path: &Path, marker: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join("threads.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "bindings": [],
+                "marker": marker
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("turns.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "threads": {},
+                "activeRuns": {},
+                "submissionIntents": {},
+                "marker": marker
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_threads_only_hermes_state(path: &Path, marker: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join("threads.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "bindings": [],
+                "marker": marker
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn state_marker(path: &Path, file_name: &str) -> String {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(path.join(file_name)).unwrap())
+            .unwrap()["marker"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
     fn hermes_state_uses_application_specific_state_directory() {
         let mut home = crate::test_support::TempHome::new();
@@ -1709,10 +2240,8 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let legacy = root.path().join(".codex/hermes-bridge");
-        std::fs::create_dir_all(&legacy).unwrap();
+        write_complete_hermes_state(&legacy, "legacy");
         std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(legacy.join("threads.json"), b"threads").unwrap();
-        std::fs::write(legacy.join("turns.json"), b"turns").unwrap();
         std::fs::set_permissions(
             legacy.join("threads.json"),
             std::fs::Permissions::from_mode(0o644),
@@ -1724,14 +2253,8 @@ mod tests {
         migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
 
         assert!(!legacy.exists());
-        assert_eq!(
-            std::fs::read(destination.join("threads.json")).unwrap(),
-            b"threads"
-        );
-        assert_eq!(
-            std::fs::read(destination.join("turns.json")).unwrap(),
-            b"turns"
-        );
+        assert_eq!(state_marker(&destination, "threads.json"), "legacy");
+        assert_eq!(state_marker(&destination, "turns.json"), "legacy");
         assert_eq!(
             std::fs::metadata(&destination)
                 .unwrap()
@@ -1752,40 +2275,333 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn legacy_hermes_state_never_replaces_a_nonempty_destination() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn legacy_hermes_state_quarantines_incidental_destination_files() {
         let root = tempfile::tempdir().unwrap();
         let legacy = root.path().join(".codex/hermes-bridge");
         let destination = root.path().join("app-state/hermes-bridge");
-        std::fs::create_dir_all(&legacy).unwrap();
+        write_complete_hermes_state(&legacy, "legacy");
         std::fs::create_dir_all(&destination).unwrap();
-        std::fs::write(legacy.join("threads.json"), b"legacy").unwrap();
-        std::fs::set_permissions(
-            legacy.join("threads.json"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        std::fs::write(destination.join("threads.json"), b"current").unwrap();
+        std::fs::write(destination.join(".DS_Store"), b"incidental").unwrap();
 
         migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
 
+        assert_eq!(state_marker(&destination, "threads.json"), "legacy");
+        assert!(!legacy.exists());
+        let quarantines = std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("pre-migration")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(quarantines.len(), 1);
         assert_eq!(
-            std::fs::read(destination.join("threads.json")).unwrap(),
-            b"current"
+            std::fs::read(quarantines[0].path().join(".DS_Store")).unwrap(),
+            b"incidental"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hermes_state_rejects_turns_only_or_divergent_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy/hermes-bridge");
+        let partial = root.path().join("turns-only/hermes-bridge");
+        write_complete_hermes_state(&legacy, "legacy");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(
+            partial.join("turns.json"),
+            serde_json::to_vec(&empty_turn_log_value()).unwrap(),
+        )
+        .unwrap();
+
+        let error = migrate_legacy_hermes_state(Some(&legacy), &partial).unwrap_err();
+        assert!(error.to_string().contains("without threads.json"));
+        assert_eq!(state_marker(&legacy, "threads.json"), "legacy");
+
+        let destination = root.path().join("different/hermes-bridge");
+        write_complete_hermes_state(&destination, "different");
+        let error = migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap_err();
+        assert!(error.to_string().contains("complete but different"));
+        assert_eq!(state_marker(&destination, "threads.json"), "different");
+        assert_eq!(state_marker(&legacy, "threads.json"), "legacy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_complete_destination_is_authoritative_and_cleans_legacy_journals() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy/hermes-bridge");
+        let destination = root.path().join("destination/hermes-bridge");
+        write_complete_hermes_state(&legacy, "same");
+        write_complete_hermes_state(&destination, "same");
+
+        migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
+
+        assert!(!legacy.exists());
+        assert_eq!(state_marker(&destination, "turns.json"), "same");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn threads_only_legacy_and_destination_are_valid_empty_turn_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy/hermes-bridge");
+        let destination = root.path().join("destination/hermes-bridge");
+        write_threads_only_hermes_state(&legacy, "thread-only");
+
+        migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
+
+        assert!(!legacy.exists());
+        assert_eq!(state_marker(&destination, "threads.json"), "thread-only");
+        assert_eq!(
+            read_json_value(&destination.join("turns.json")).unwrap(),
+            empty_turn_log_value()
+        );
+
+        let second_legacy = root.path().join("second-legacy/hermes-bridge");
+        let second_destination = root.path().join("second-destination/hermes-bridge");
+        write_threads_only_hermes_state(&second_legacy, "same-thread");
+        write_threads_only_hermes_state(&second_destination, "same-thread");
+
+        migrate_legacy_hermes_state(Some(&second_legacy), &second_destination).unwrap();
+
+        assert!(!second_legacy.exists());
+        assert_eq!(
+            read_json_value(&second_destination.join("turns.json")).unwrap(),
+            empty_turn_log_value()
+        );
+
+        let conflicting_legacy = root.path().join("conflicting-legacy/hermes-bridge");
+        let conflicting_destination = root.path().join("conflicting-destination/hermes-bridge");
+        write_threads_only_hermes_state(&conflicting_legacy, "legacy-thread");
+        write_threads_only_hermes_state(&conflicting_destination, "destination-thread");
+        assert!(
+            migrate_legacy_hermes_state(Some(&conflicting_legacy), &conflicting_destination)
+                .is_err()
         );
         assert_eq!(
-            std::fs::read(legacy.join("threads.json")).unwrap(),
-            b"legacy"
+            state_marker(&conflicting_legacy, "threads.json"),
+            "legacy-thread"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_legacy_snapshot_is_restored_instead_of_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy/hermes-bridge");
+        let destination = root.path().join("destination/hermes-bridge");
+        write_complete_hermes_state(&legacy, "before-copy");
+
+        let error = migrate_legacy_hermes_state_with_hooks(
+            Some(&legacy),
+            &destination,
+            |_| Ok(()),
+            |legacy_path| {
+                let mut turns = read_json_value(&legacy_path.join("turns.json"))?;
+                turns["marker"] = serde_json::Value::String("concurrent-write".to_string());
+                std::fs::write(
+                    legacy_path.join("turns.json"),
+                    serde_json::to_vec_pretty(&turns)?,
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("was preserved"));
+        assert_eq!(state_marker(&legacy, "turns.json"), "concurrent-write");
+        assert_eq!(state_marker(&destination, "turns.json"), "before-copy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_source_and_mutation_during_copy_never_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let corrupt = root.path().join("corrupt/hermes-bridge");
+        let corrupt_destination = root.path().join("corrupt-destination/hermes-bridge");
+        write_complete_hermes_state(&corrupt, "before-corruption");
+        std::fs::write(corrupt.join("turns.json"), b"{not-json").unwrap();
+
+        assert!(migrate_legacy_hermes_state(Some(&corrupt), &corrupt_destination).is_err());
+        assert!(corrupt.exists());
+        assert!(!corrupt_destination.exists());
+
+        let changing = root.path().join("changing/hermes-bridge");
+        let changing_destination = root.path().join("changing-destination/hermes-bridge");
+        write_complete_hermes_state(&changing, "before-copy");
+        let error = migrate_legacy_hermes_state_with_hooks(
+            Some(&changing),
+            &changing_destination,
+            |legacy_path| {
+                let mut turns = read_json_value(&legacy_path.join("turns.json"))?;
+                turns["marker"] = serde_json::Value::String("during-copy".to_string());
+                std::fs::write(
+                    legacy_path.join("turns.json"),
+                    serde_json::to_vec_pretty(&turns)?,
+                )?;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being copied")
+        );
+        assert_eq!(state_marker(&changing, "turns.json"), "during-copy");
+        assert!(!changing_destination.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn comparison_failure_after_detach_restores_legacy_path() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy/hermes-bridge");
+        let destination = root.path().join("destination/hermes-bridge");
+        write_complete_hermes_state(&legacy, "before-parse-failure");
+
+        let error = migrate_legacy_hermes_state_with_hooks(
+            Some(&legacy),
+            &destination,
+            |_| Ok(()),
+            |legacy_path| {
+                std::fs::write(legacy_path.join("turns.json"), b"{torn-json")?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("was preserved"));
+        assert!(legacy.exists());
+        assert_eq!(
+            std::fs::read(legacy.join("turns.json")).unwrap(),
+            b"{torn-json"
         );
         assert_eq!(
-            std::fs::metadata(legacy.join("threads.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
+            state_marker(&destination, "turns.json"),
+            "before-parse-failure"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incidental_only_legacy_state_is_secured_without_migration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy/hermes-bridge");
+        let destination = root.path().join("destination/hermes-bridge");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let stale = legacy.join("turns.json.123.4.tmp");
+        std::fs::write(&stale, b"sensitive stale turn transcript").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
+
+        assert!(!destination.exists());
+        assert_eq!(
+            std::fs::metadata(&legacy).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(stale).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn semantically_identical_reordered_json_does_not_create_a_false_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy/hermes-bridge");
+        let destination = root.path().join("destination/hermes-bridge");
+        write_complete_hermes_state(&legacy, "semantic");
+        write_complete_hermes_state(&destination, "semantic");
+        let threads = read_json_value(&destination.join("threads.json")).unwrap();
+        let turns = read_json_value(&destination.join("turns.json")).unwrap();
+        std::fs::write(
+            destination.join("threads.json"),
+            serde_json::to_vec(&threads).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join("turns.json"),
+            serde_json::to_vec(&turns).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(
+            std::fs::read(legacy.join("threads.json")).unwrap(),
+            std::fs::read(destination.join("threads.json")).unwrap()
+        );
+
+        migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
+
+        assert!(!legacy.exists());
+        assert_eq!(state_marker(&destination, "threads.json"), "semantic");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_rejects_symlinked_source_destination_and_canonical_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_source = root.path().join("real-source");
+        write_complete_hermes_state(&real_source, "source");
+        let source_link = root.path().join("source-link");
+        symlink(&real_source, &source_link).unwrap();
+        let destination = root.path().join("destination");
+        assert!(migrate_legacy_hermes_state(Some(&source_link), &destination).is_err());
+        assert!(!destination.exists());
+
+        let real_destination = root.path().join("real-destination");
+        std::fs::create_dir(&real_destination).unwrap();
+        let destination_link = root.path().join("destination-link");
+        symlink(&real_destination, &destination_link).unwrap();
+        assert!(migrate_legacy_hermes_state(Some(&real_source), &destination_link).is_err());
+
+        let symlinked_file_source = root.path().join("symlinked-file-source");
+        std::fs::create_dir(&symlinked_file_source).unwrap();
+        let outside = root.path().join("outside.json");
+        std::fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, symlinked_file_source.join("threads.json")).unwrap();
+        std::fs::write(symlinked_file_source.join("turns.json"), b"turns").unwrap();
+        assert!(migrate_legacy_hermes_state(Some(&symlinked_file_source), &destination).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+
+        let symlinked_file_destination = root.path().join("symlinked-file-destination");
+        std::fs::create_dir(&symlinked_file_destination).unwrap();
+        symlink(&outside, symlinked_file_destination.join("threads.json")).unwrap();
+        std::fs::write(symlinked_file_destination.join("turns.json"), b"turns").unwrap();
+        assert!(
+            migrate_legacy_hermes_state(Some(&real_source), &symlinked_file_destination).is_err()
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn migration_works_when_legacy_and_destination_are_on_different_filesystems() {
+        let Ok(shm_root) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let destination_root = tempfile::tempdir().unwrap();
+        let legacy = shm_root.path().join("hermes-bridge");
+        let destination = destination_root.path().join("hermes-bridge");
+        write_complete_hermes_state(&legacy, "cross-device");
+
+        migrate_legacy_hermes_state(Some(&legacy), &destination).unwrap();
+
+        assert!(!legacy.exists());
+        assert_eq!(state_marker(&destination, "threads.json"), "cross-device");
     }
 
     #[test]
